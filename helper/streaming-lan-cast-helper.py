@@ -2088,6 +2088,29 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                 self.send_header(k, v)
         def do_OPTIONS(self):
             self.send_response(204); self._cors(); self.send_header("Content-Length", "0"); self.end_headers()
+        def do_HEAD(self):
+            # The player sends HEAD to learn a segment's type when the url has no media extension,
+            # as with the /p?u= urls served here. The type comes from the source through a one-byte
+            # request, since not every host answers HEAD.
+            if self._foreign():
+                self.send_error(403); return
+            u = (_qparam(self.path, "u") or [""])[0] if self.path.split("?", 1)[0] == "/p" else ""
+            name = (u or self.path).split("?")[0].lower()
+            ct = ""
+            if u and not name.endswith(".m3u8"):
+                try:
+                    status, uh, _it, up = _fetch_ranged(u, "bytes=0-0", timeout=8)
+                    up.close()
+                    if status < 400:
+                        ct = uh.get("Content-Type") or ""
+                except Exception:
+                    pass
+            if (not ct) or "text/html" in ct or "octet-stream" in ct or ct.startswith("image/"):
+                ct = ("application/vnd.apple.mpegurl" if name.endswith(".m3u8")
+                      else "video/mp2t" if name.endswith(".ts")
+                      else "audio/aac" if name.endswith(".aac") else "video/mp4")
+            self.send_response(200); self.send_header("Content-Type", ct)
+            self._cors([("Connection", "close")]); self.end_headers()
         def _serve_m3u8(self, text, base):
             body = _rewrite(text, base).encode()
             self.send_response(200); self.send_header("Content-Type", "application/vnd.apple.mpegurl")
@@ -2326,7 +2349,7 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                                     break
                         if r is None:
                             raise e
-                    text = r.read().decode("utf-8", "replace")
+                    text = _one_variant_master(r.read().decode("utf-8", "replace"), cur["src"], quality)
                     if not dbg["m3u8"]:
                         dbg["m3u8"] = True
                         log(f"proxy: receiver fetched /live.m3u8 [{_proxy_playlist_note(text)}] (client {self.client_address[0]})")
@@ -2378,6 +2401,48 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                         self.send_error(400); return
                     res_tail = _redact_url(u).rsplit("/", 1)[-1] or p
                     is_pl = u.split("?")[0].endswith(".m3u8")
+                    req_range = None if is_pl else self.headers.get("Range")
+                    if req_range:
+                        # A playlist can name its segments as byte ranges of one file. The receiver
+                        # then asks for each range, which goes to the host with the same Range, so
+                        # the reply starts at the byte asked for.
+                        status, uh, body_it, up = _fetch_ranged(u, req_range)
+                        try:
+                            if status >= 400:
+                                raise _UpstreamError(status)
+                            status, crange, clen, skip = _align_to_request(req_range, status, uh)
+                            ct = uh.get("Content-Type") or ""
+                            if (not ct) or "text/html" in ct or "octet-stream" in ct or ct.startswith("image/"):
+                                ct = "video/mp2t" if u.split("?")[0].endswith(".ts") else "video/mp4"
+                            extra = [("Accept-Ranges", "bytes"),
+                                     ("Access-Control-Expose-Headers", "Content-Range, Content-Length")]
+                            if crange:
+                                extra.append(("Content-Range", crange))
+                            extra.append(("Content-Length", clen) if clen is not None else ("Connection", "close"))
+                            self.send_response(status)
+                            self.send_header("Content-Type", ct)
+                            self._cors(extra); self.end_headers()
+                            _sent = 0
+                            for chunk in body_it:
+                                if not chunk:
+                                    continue
+                                if skip:
+                                    if len(chunk) <= skip:
+                                        skip -= len(chunk); continue
+                                    chunk, skip = chunk[skip:], 0
+                                self.wfile.write(chunk)
+                                _sent += len(chunk)
+                                _SEG_SERVED["at"] = time.monotonic()
+                        finally:
+                            try:
+                                up.close()
+                            except Exception:
+                                pass
+                        if dbg["segn"] < 3:
+                            dbg["segn"] += 1
+                            log(f"proxy: segment {dbg['segn']} served {_sent / 1048576:.1f}MB in "
+                                f"{time.monotonic() - _seg_t0:.1f}s ({req_range})")
+                        return
                     try:
                         r = None if is_pl else _ahead_take(u)
                         if r is None:
@@ -3575,6 +3640,10 @@ def serve_control(port):
                     media_probed = True
                     # a LIVE stream: cast the fresh media the classifier chose, not a stale/wrong/AV1 variant
                     if model["live"] and model["source"]:
+                        media = model["source"]
+                    elif model["separate_av"] and model["role"] == "master":
+                        # The variant's own playlist has video only, so the proxy serves the master
+                        # cut down to this variant and its audio.
                         media = model["source"]
                     # The classifier already fetched + understood the source (HLS, live/VOD, low-latency),
                     # so hand the verdict to the proxy: it can skip re-fetching to re-probe (a slow, and on
@@ -4822,6 +4891,35 @@ def _parse_master_variants(url, text):
         if cur is None or key > (_VCODEC_ORDER.get(cur["vcodec"], 0), cur["bw"]):
             best[v["quality"]] = v
     return sorted(best.values(), key=lambda v: (v["height"], v["bw"]), reverse=True)
+
+
+def _one_variant_master(text, base, quality=""):
+    """Cut a master with separate audio renditions down to one video variant and the audio group it
+    names. The variant is the one of the given quality, or the highest. When the same video is listed
+    once per audio codec, the AAC entry is kept. Subtitle and caption groups are dropped. Any other
+    playlist is returned unchanged."""
+    variants = _parse_master_variants(base, text)
+    if not variants or "#EXT-X-MEDIA:TYPE=AUDIO" not in text:
+        return text
+    pick = next((v for v in variants if v["quality"] == quality), None) or variants[0]
+    lines = [ln.strip() for ln in text.splitlines()]
+    infs = []
+    for i, ln in enumerate(lines):
+        if ln.startswith("#EXT-X-STREAM-INF"):
+            uri = next((x for x in lines[i + 1:] if x and not x.startswith("#")), "")
+            if uri and urllib.parse.urljoin(base, uri) == pick["url"]:
+                infs.append(ln)
+    inf = next((ln for ln in infs if "mp4a" in ln), infs[0] if infs else pick["inf"])
+    mg = re.search(r'AUDIO="([^"]+)"', inf)
+    if not mg:
+        return text
+    audio = [ln for ln in lines if ln.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in ln
+             and f'GROUP-ID="{mg.group(1)}"' in ln]
+    if not audio:
+        return text
+    inf = re.sub(r',(?:SUBTITLES|CLOSED-CAPTIONS)=(?:"[^"]*"|[^,]*)', "", inf)
+    head = [ln for ln in lines if ln.startswith(("#EXT-X-VERSION", "#EXT-X-INDEPENDENT-SEGMENTS"))]
+    return "\n".join(["#EXTM3U"] + head + audio + [inf, pick["url"]]) + "\n"
 
 
 _MASTER_NAMES = ("index.m3u8", "master.m3u8", "playlist.m3u8")
