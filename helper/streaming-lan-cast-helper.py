@@ -2571,16 +2571,19 @@ def discover_cast_devices(timeout=2.0):
         zc = None                      # no multicast socket on this network
         _disc_note("mdns", e)
     if zc is not None:
+        browser = None
         try:
-            ServiceBrowser(zc, "_googlecast._tcp.local.", _Listener())
+            browser = ServiceBrowser(zc, "_googlecast._tcp.local.", _Listener())
             time.sleep(timeout)
         except Exception:
             pass
         finally:
-            try:
-                zc.close()
-            except Exception:
-                pass
+            # The browser runs a thread of its own, which closing the socket does not end.
+            for _end in ((browser.cancel,) if browser is not None else ()) + (zc.close,):
+                try:
+                    _end()
+                except Exception:
+                    pass
     return list(found.values())
 
 
