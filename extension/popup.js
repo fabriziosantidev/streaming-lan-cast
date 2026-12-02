@@ -313,6 +313,7 @@ function startStatusPoll() {
       // the helper may have stepped the quality itself: the trigger names what plays now
       else if (s.quality && s.quality !== qCtx.castQuality.value) { qCtx.castQuality.value = s.quality; qSyncTrig("castQuality"); }
       renderAuto(s);
+      $("rxNote").hidden = !(s.casting && s.plainrx);
     }
   }, 1500);
 }
@@ -390,6 +391,7 @@ function showCasting(name, what, url, quality) {
   $("castingName").textContent = name;
   $("castingTitle").textContent = what || "";
   $("autoNote").hidden = true;
+  $("rxNote").hidden = true;
   populateCastQuality(url || "", quality || "best");
   view("casting");
 }

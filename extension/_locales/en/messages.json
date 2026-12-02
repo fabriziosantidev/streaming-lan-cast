@@ -175,6 +175,9 @@
     "message": "The TV takes $1 Mb/s and $2 needs $3; there is no lower quality to switch to.",
     "description": "$1 measured Mb/s, $2 quality, $3 Mb/s it needs"
   },
+  "plainRxMsg": {
+    "message": "Playing on the TV's basic player: the Streaming LAN Cast player is not available on this device, so seeking and the live window are limited."
+  },
   "autoBackBtn": {
     "message": "Back to $1",
     "description": "$1 the quality the helper stepped down from"

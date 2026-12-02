@@ -175,6 +175,9 @@
     "message": "El TV recibe $1 Mb/s y $2 necesita $3; no hay una calidad menor a la que bajar.",
     "description": "$1 Mb/s medidos, $2 calidad, $3 Mb/s que necesita"
   },
+  "plainRxMsg": {
+    "message": "Se reproduce con el reproductor básico del TV: el de Streaming LAN Cast no está disponible en este dispositivo, así que los saltos y la ventana en vivo quedan limitados."
+  },
   "autoBackBtn": {
     "message": "Volver a $1",
     "description": "$1 la calidad desde la que el helper bajó"

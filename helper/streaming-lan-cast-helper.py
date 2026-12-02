@@ -92,6 +92,7 @@ PROXY_ERR_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-proxy-e
 PROXY_CTL_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-proxy-ctl.json")    # control->proxy: switch the cast between live and the recording
 PROXY_NOLIVE_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-nolive")         # proxy->control: this cast has no live edge to return to
 PROXY_SEEK_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-seekable")         # proxy->control: this cast carries its own timeline, so it can be moved through
+PROXY_PLAINRX_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-plainrx")       # proxy->control: this cast plays on Google's default receiver
 PROXY_LINK_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-link.json")      # proxy->control: the TV takes less than this quality needs
 # The live stream this cast is replaying and where from. Held here because the playlist is served on
 # one thread and re-anchored on another, and both have to agree on which moment the cast starts at.
@@ -3045,14 +3046,20 @@ def _cast_connect(host, port, uuid, model, name, timeout=15):
 # BUT calling quit on a device that's already idle spuriously RELAUNCHES it (showing the receiver
 # splash), so every quit below is guarded by checking this is still the running app.
 _CAST_RECEIVER_APP = os.environ.get("SLC_CAST_APP_ID", "C4B6F8FF")
+# Google's Default Media Receiver, which every Cast device carries. A cast plays on it when the
+# device does not bring up the app under the id above: plain playback, without the branded
+# receiver's seeking, live window and command guard.
+_CAST_DEFAULT_APP = "CC1AD845"
 
 
 def cast_quit(host, port, uuid, model, name):
     """Stop playback on a cast device (back to home). Only quits if OUR media receiver is still
-    the running app. Quitting an already-idle device just relaunches its splash screen."""
+    the running app: the branded receiver, or the default one when the running cast said it
+    plays there. Quitting an already-idle device just relaunches its splash screen."""
     try:
         cc = _cast_connect(host, port, uuid, model, name, timeout=8)
-        if getattr(cc, "app_id", None) == _CAST_RECEIVER_APP:
+        app = getattr(cc, "app_id", None)
+        if app == _CAST_RECEIVER_APP or (app == _CAST_DEFAULT_APP and os.path.exists(PROXY_PLAINRX_FILE)):
             cc.quit_app()
             time.sleep(0.5)
         cc.disconnect()
@@ -3956,6 +3963,7 @@ def serve_control(port):
                     _safe_unlink(PROXY_NOLIVE_FILE)      # and a stale "no live edge" marker
                     _safe_unlink(PROXY_SEEK_FILE)        # and a stale "this one can be moved through"
                     _safe_unlink(PROXY_LINK_FILE)        # and a stale word on the TV's link
+                    _safe_unlink(PROXY_PLAINRX_FILE)     # and a stale "playing on the default receiver"
                     _spawn_proxy(extra, headers)        # kill old (if any) + launch + record pid
                     epoch["n"] += 1
                     this_epoch = epoch["n"]
@@ -4222,6 +4230,7 @@ def serve_control(port):
             except Exception:
                 pass
             _nolive = os.path.exists(PROXY_NOLIVE_FILE)
+            _plainrx = os.path.exists(PROXY_PLAINRX_FILE)
             _seekable = ""
             try:
                 with open(PROXY_SEEK_FILE, encoding="utf-8") as _sf:
@@ -4236,6 +4245,7 @@ def serve_control(port):
                         **({"perror": perror} if perror else {}),
                         **({"dvr": True} if _dvr_on else {}),
                         **({"nolive": True} if (alive and _nolive) else {}),
+                        **({"plainrx": True} if (alive and _plainrx) else {}),
                         **({"seekable": _seekable} if (alive and _seekable) else {})})
 
         def _ping(self, q):
@@ -6351,6 +6361,7 @@ def run_cast(args):
     to stay proxied); the receiver's native player handles playback: adaptive sync, gap-jumping,
     fragment/playlist retries and discontinuity handling. Sources that aren't a direct playlist
     (Twitch, etc.) are resolved to their HLS with streamlink first. A finite VOD is cast seekable."""
+    global _CAST_RECEIVER_APP
     import pychromecast
     from pychromecast.controllers import BaseController
 
@@ -6828,17 +6839,39 @@ def run_cast(args):
         _title_thr.start()
 
     # launch the branded receiver and wait for it to come to the foreground
-    if getattr(cc, "app_id", None) != _CAST_RECEIVER_APP:
+    def _launch_refused():
+        """The reason the device gave for refusing the launch it was last asked for, or ''."""
         try:
-            cc.start_app(_CAST_RECEIVER_APP)
-        except Exception as e:
-            # a slow cold launch can outlast the ~10s start_app timeout; the app is still coming up,
-            # so wait for it below
-            log(f"cast: start_app slow ({type(e).__name__}); waiting for the receiver to foreground")
-    for _ in range(40):
-        if getattr(cc, "app_id", None) == _CAST_RECEIVER_APP:
-            break
-        time.sleep(0.5)
+            lf = cc.socket_client.receiver_controller.launch_failure
+            return str(getattr(lf, "reason", "") or "") if lf else ""
+        except Exception:
+            return ""
+
+    def _launch(app):
+        if getattr(cc, "app_id", None) != app:
+            try:
+                cc.start_app(app)
+            except Exception as e:
+                # a slow cold launch can outlast the ~10s start_app timeout; the app is still coming up,
+                # so wait for it below
+                log(f"cast: start_app slow ({type(e).__name__}); waiting for the receiver to foreground")
+        for _ in range(40):
+            if getattr(cc, "app_id", None) == app or _launch_refused():
+                break
+            time.sleep(0.5)
+        return getattr(cc, "app_id", None) == app
+
+    if not _launch(_CAST_RECEIVER_APP) and _CAST_RECEIVER_APP != _CAST_DEFAULT_APP:
+        # The device did not bring the receiver up: it refused the launch, for whatever reason, or
+        # it never answered. The cast goes on with the default receiver, and a marker file tells
+        # the control server so the popup can say it.
+        log(f"cast: the device did not launch {_CAST_RECEIVER_APP} ({_launch_refused() or 'no answer'}); playing on the default receiver")
+        _CAST_RECEIVER_APP = _CAST_DEFAULT_APP
+        if _launch(_CAST_RECEIVER_APP):
+            try:
+                open(PROXY_PLAINRX_FILE, "w").close()
+            except OSError:
+                pass
     if getattr(cc, "app_id", None) != _CAST_RECEIVER_APP:
         log("cast: receiver app did not launch")
         httpd.shutdown(); _safe_unlink(PIDFILE); clear_cast_state(); os._exit(1)
@@ -6870,6 +6903,17 @@ def run_cast(args):
     elif _open_at is not None:
         log(f"cast: opening at t={int(_open_at)}s")
     mc = cc.media_controller
+
+    def _plain_state():
+        """The media status of the default receiver as this loop's state names: playing, buffering,
+        paused or idle, or None while there is no status."""
+        try:
+            mc.update_status()
+            time.sleep(0.3)
+            ps = str(getattr(mc.status, "player_state", "") or "").lower()
+        except Exception:
+            return None
+        return ps if ps in ("playing", "buffering", "paused", "idle") else None
 
     def _media_channel_up(timeout=20.0):
         """Wait for the receiver in the foreground to announce its media channel. The library sends
@@ -7092,6 +7136,10 @@ def run_cast(args):
             log(f"cast: receiver no longer active on the TV (app={app}); shutting down")
             break
         st = slc.last.get("state") if slc.last else None
+        # Google's default receiver sends no status of its own on this namespace, so on it the
+        # state comes from the standard media status instead.
+        if _CAST_RECEIVER_APP == _CAST_DEFAULT_APP:
+            st = _plain_state()
         # A broadcast that ended leaves the receiver with nothing more to play; two minutes of that
         # and the cast closes, which takes the session off every device's cast controls.
         if _WIN["ended_at"] and st in (None, "idle", "buffering", "paused"):
@@ -7104,7 +7152,7 @@ def run_cast(args):
             ended_idle_since = 0.0
         if st == "playing" and not played:
             played = True
-            log(f"cast: playing (receiver rx={slc.last.get('ver')})")
+            log(f"cast: playing (receiver rx={slc.last.get('ver') if slc.last else 'default'})")
         if st == "playing":
             if playing_since == 0.0:
                 playing_since = time.monotonic()
