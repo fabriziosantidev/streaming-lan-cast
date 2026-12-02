@@ -103,9 +103,11 @@ carries no analytics or tracking and stores nothing on the device.
 
 This project's player opens a cast only from an address on your local network, which is where
 the helper serves it. It refuses a load whose media, subtitles or ad clips name any other
-address, and fetches nothing from that address. For some sources the helper hands the player a
-manifest, and the TV then fetches the media itself from the site you chose to cast. A cast
-shown with a title card also loads that card's image from the site.
+address, and fetches nothing from that address. The helper relays the media to the TV too. The
+exception is a DASH stream whose manifest points its segments outside their own folder (by full
+addresses, by paths from the site's root or a step up), and the TV then fetches those segments
+itself from the site you chose to cast.
+A cast shown with a title card also loads that card's image from the site.
 
 While it plays, this project's player reports its state to the helper over the Cast connection
 on your network: position, buffering, errors, and the last remote-control keys pressed. The

@@ -65,6 +65,7 @@ import tempfile
 import threading
 import time
 import atexit
+import base64
 import errno as errno_mod
 import datetime
 import shutil
@@ -1676,7 +1677,7 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
     endpoint. media_kind 'hls' rewrites every playlist URL to route back through here (so segments and
     nested playlists inherit those headers + CORS); 'file' streams a direct media file at /live.<ext>
     and forwards byte-range requests so the receiver can seek; 'dash' serves the manifest at /live.mpd
-    with its URLs resolved against the source, and the receiver fetches the media from the origin.
+    with its media addresses pointed back here (see _relay_mpd), so segments come through as well.
     relink() resolves the page again and returns the new source URL. The proxy calls it when the
     source refuses the URL being served, since a signed URL can stop being accepted mid-cast."""
     HDRS = dict(hdr_map or {})
@@ -1726,7 +1727,9 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
         class _Resp:
             # .read() over iter_content (curl_cffi exposes the streamed body only there, not via .content):
             # read(-1) drains the whole body, read(n>=0) yields the next chunk.
-            def __init__(self, r): self.headers = r.headers; self._it = r.iter_content(chunk_size=65536)
+            def __init__(self, r):
+                self.headers = r.headers; self.url = getattr(r, "url", None)
+                self._it = r.iter_content(chunk_size=65536)
             def read(self, n=-1):
                 if n is None or n < 0:
                     return b"".join(self._it)
@@ -1783,6 +1786,42 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                         break
                     yield c
             return status, r.headers, _it(), r
+
+    # Relays a DASH manifest's media through this proxy. Each absolute http(s) BaseURL becomes
+    # /d/<key>/, where the key is the directory that BaseURL names, base64url-encoded, and
+    # /d/<key>/<rest> fetches <rest> from that directory. The media then reaches the receiver over
+    # the same route as the manifest. The manifest's Location and PatchLocation elements are dropped,
+    # so the receiver keeps refreshing it here. A manifest whose segments or nested BaseURLs climb
+    # out of their directory (a root-relative path, a ../ step, an absolute address) is served
+    # unchanged, and the receiver fetches its media directly.
+    def _relay_mpd(text):
+        from xml.sax.saxutils import escape, unescape
+        if (re.search(r"""\b(?:media|initialization|sourceURL)=["'](?:/|[a-zA-Z][\w+.-]*://|[^"']*\.\./)""", text)
+                or re.search(r"<BaseURL[^>]*>\s*(?:/|[^<]*\.\./)", text)):
+            if not dbg.get("dash_direct"):
+                dbg["dash_direct"] = True
+                log("proxy: the DASH manifest names its segments outside their directory, so the receiver fetches them directly")
+            return text
+        def _base(mo):
+            u = unescape(mo.group(2).strip())
+            if not re.match(r"https?://", u):
+                return mo.group(0)
+            key = base64.urlsafe_b64encode(urllib.parse.urljoin(u, ".").encode()).decode().rstrip("=")
+            return mo.group(1) + escape(f"/d/{key}/") + mo.group(3)
+        text = re.sub(r"<(Patch)?Location\b[^>]*>[^<]*</(Patch)?Location>", "", text)
+        return re.sub(r"(<BaseURL[^>]*>)([^<]*)(</BaseURL>)", _base, text)
+
+    def _relayed_url(path, query):
+        """The source address of a /d/<key>/<rest> request, or '' when the key names no http(s)
+        directory."""
+        key, _, rest = path[3:].partition("/")
+        try:
+            base = base64.urlsafe_b64decode(key + "=" * (-len(key) % 4)).decode()
+        except (ValueError, UnicodeDecodeError):
+            return ""
+        if not re.match(r"https?://[^/]+/", base) or not rest or ".." in urllib.parse.unquote(rest).split("/"):
+            return ""
+        return base + rest + (("?" + query) if query else "")
 
     def _rewrite(text, base):
         # point every URL (segment, variant, key, map) at /p?u=<absolute> so it stays proxied
@@ -2381,14 +2420,17 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                     return
                 if media_kind == "dash" and p == "/live.mpd":
                     # Fetched from the source per request, so a dynamic manifest refreshes through the
-                    # proxy; the media itself is fetched by the receiver straight from the origin, which
-                    # the absolutized URLs point at.
+                    # proxy. Its relative addresses resolve against the address the manifest came from
+                    # after any redirect, and _relay_mpd points its BaseURLs back at the proxy, so the
+                    # receiver fetches the segments over the same route as the manifest.
                     r = _fetch(source_url)
+                    final = getattr(r, "url", None) or (r.geturl() if hasattr(r, "geturl") else "") or source_url
                     text = r.read().decode("utf-8", "replace")
                     if not dbg["m3u8"]:
                         dbg["m3u8"] = True
-                        log(f"proxy: receiver fetched /live.mpd [{len(text)}B manifest] (client {self.client_address[0]})")
-                    text = _absolutize_mpd(text, source_url)
+                        log(f"proxy: receiver fetched /live.mpd [{len(text)}B manifest] (client {self.client_address[0]})"
+                            + (f", resolved to {_redact_url(final)[:80]}" if final != source_url else ""))
+                    text = _relay_mpd(_absolutize_mpd(text, final))
                     _qm = re.match(r"(\d+)", quality or "")
                     if _qm:
                         text = _mpd_filter_height(text, int(_qm.group(1)))
@@ -2555,7 +2597,7 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                         log("proxy: receiver fetched first segment/sub-playlist")
                     _tail_serve(_seq, self)
                     return
-                if p == "/p" or p.startswith("/s/") or p.startswith("/r/"):
+                if p == "/p" or p.startswith("/s/") or p.startswith("/r/") or p.startswith("/d/"):
                     _seg_t0 = time.monotonic()
                     _SEG_SERVED["at"] = _seg_t0    # a segment in flight is progress too, not only a finished one
                     if not dbg["seg"]:
@@ -2574,6 +2616,9 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                             self.send_error(400); return
                         if _REPLAY["gd"]:
                             u = _lmt_url(u, _lmt_in(u) + _REPLAY["gd"])
+                    elif p.startswith("/d/"):
+                        # A DASH segment under one of the manifest's relayed BaseURLs.
+                        u = _relayed_url(p, self.path.split("?", 1)[1] if "?" in self.path else "")
                     elif p.startswith("/r/"):
                         # A segment of the window, named by its file under the recording's playlist.
                         if not _REPLAY["rec"] or "/" in p[3:] or ".." in p:
