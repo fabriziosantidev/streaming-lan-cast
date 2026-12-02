@@ -7486,7 +7486,8 @@ def run_cast(args):
                     f"t={slc.last.get('t')} cov={slc.last.get('cov')} b0={slc.last.get('b0')} "
                     f"pa={slc.last.get('pa')} rs={slc.last.get('rs')} nl={slc.last.get('nl')} ip={slc.last.get('ip')} want={slc.last.get('want')} lsr={slc.last.get('lsr')} "
                     f"stalls={stalls} err={slc.last.get('err')}"
-                    + "".join(f" {k}={slc.last.get(k)}" for k in ("fs", "ae", "keys", "pr", "cmds", "gd", "rej", "sh") if slc.last.get(k) is not None))
+                    + "".join(f" {k}={slc.last.get(k)}" for k in ("fs", "ae", "keys", "pr", "cmds", "gd", "rej", "sh", "ps", "ve", "cd")
+                              if slc.last.get(k) is not None))
 
     _quit()
     if httpd:
