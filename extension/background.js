@@ -12,6 +12,8 @@ if (typeof importScripts === "function") importScripts("browser-polyfill.js");
 // Headers the sniffer captures to replay. Keep in sync with the helper's _REPLAY_HEADERS
 // (helper/streaming-lan-cast-helper.py). That set is the security boundary; this must be a subset.
 const WANT = ["referer", "origin", "user-agent", "cookie"];
+// The optional source-detection grant. Mirrors DETECT_PERM in constants.js.
+const DETECT_GRANT = { permissions: ["webRequest"], origins: ["<all_urls>"] };
 
 const perTab = new Map();    // tabId -> Map(url -> {url, type, headers, ts})
 const hdrStash = new Map();  // requestId -> {Referer, Origin, User-Agent, Cookie}
@@ -38,9 +40,12 @@ const HELPER_TOKEN_HEADER = "X-LanCast-Token";
 // Mirror detected sources into storage.session so the popup can still read them after a suspend
 // (and a cast doesn't silently replay without the captured Cookie). storage.session is in-memory,
 // extension-scoped, survives event-page suspension, and is cleared on browser restart.
+let capGen = 0;   // bumped by forgetCaptured(), so a write already under way does not bring data back
 async function persistTab(tabId) {
+  const gen = capGen;
   try {
     const cur = (await browser.storage.session.get("sniffed")).sniffed || {};
+    if (gen !== capGen) return;
     const m = perTab.get(tabId);
     if (m && m.size) cur[tabId] = [...m.values()];
     else delete cur[tabId];
@@ -49,6 +54,8 @@ async function persistTab(tabId) {
 }
 async function rehydrate() {
   try {
+    // Without the permission there is nothing to restore: what was captured under it is dropped.
+    if (!(await detectGranted())) { await browser.storage.session.remove("sniffed"); return; }
     const sniffed = (await browser.storage.session.get("sniffed")).sniffed || {};
     for (const [tabId, arr] of Object.entries(sniffed)) {
       const m = new Map();
@@ -353,7 +360,26 @@ function removeListeners() {
 rehydrate();
 if (browser.webRequest) installListeners();
 browser.permissions.onAdded.addListener(() => { if (browser.webRequest) installListeners(); });
-browser.permissions.onRemoved.addListener(() => { if (!browser.webRequest) removeListeners(); });
+// Revoking either half of the source-detection grant (webRequest, or access to all sites, which is
+// the one a browser lets the user switch off by itself) also drops everything captured under it: the
+// sources, their headers (Cookie included) and what was worked out from them, in memory and in session
+// storage. The polyfill keeps browser.webRequest around after the permission goes, so the grant is
+// asked about rather than read off the namespace.
+async function detectGranted() {
+  try { return await browser.permissions.contains(DETECT_GRANT); } catch { return false; }
+}
+function forgetCaptured() {
+  capGen++;
+  perTab.clear(); hdrStash.clear(); dirTab.clear(); orphanSrc.length = 0;
+  for (const t of qualTimer.values()) clearTimeout(t);
+  qualTimer.clear(); qualCache.clear(); qualLast.clear(); recCache.clear(); recLast.clear();
+  browser.storage.session.remove("sniffed").catch(() => {});
+}
+browser.permissions.onRemoved.addListener(async () => {
+  if (await detectGranted()) return;
+  removeListeners();
+  forgetCaptured();
+});
 browser.tabs.onRemoved.addListener((tabId) => {
   perTab.delete(tabId); clearTabDirs(tabId);
   qualCache.delete(tabId); clearTimeout(qualTimer.get(tabId)); qualTimer.delete(tabId); qualLast.delete(tabId);

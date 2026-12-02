@@ -142,6 +142,8 @@ can't be cast, and players that use MSE/blob with no observable manifest can't b
 No data collection, no telemetry. The current tab's address (and any detected media address/headers)
 are sent only to the local helper on `127.0.0.1`. Full policy: [`PRIVACY.md`](PRIVACY.md).
 
+To report a security problem, see [`SECURITY.md`](SECURITY.md).
+
 ## Building & publishing
 
 The extension is plain HTML/CSS/JS/JSON (no bundler or transpiler); a small step packages the Firefox and Chrome variants. [`PACKAGING.md`](PACKAGING.md) covers

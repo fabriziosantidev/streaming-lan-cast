@@ -1073,6 +1073,30 @@ function syncCastLabel() {
                                            : tOr("castButton", "Cast this tab");
 }
 
+// The site an address belongs to, as near to the browser's rule as a short list allows: the last two
+// labels of its host name, or the last three under a two-letter country code whose second level is a
+// generic one (example.co.uk, example.com.ar). Under a shared domain (CDNs, object storage, static
+// hosting, where unrelated parties each get a host name) and for an IP address, the site is the host
+// itself. The helper's _site_of groups addresses the same way; keep the two in step.
+const GENERIC_SLD = ["ac", "biz", "co", "com", "edu", "go", "gob", "gov", "info", "int", "ltd", "me", "mil",
+                     "ne", "net", "nic", "nom", "or", "org", "plc", "sch"];
+const SHARED_DOMAINS = ["akamai.net", "akamaihd.net", "akamaized.net", "amazonaws.com", "appspot.com",
+  "azureedge.net", "azurefd.net", "b-cdn.net", "backblazeb2.com", "blogspot.com", "cdn77.org",
+  "cloudflarestorage.com", "cloudfront.net", "digitaloceanspaces.com", "edgekey.net", "edgesuite.net",
+  "fastly.net", "fastlylb.net", "firebaseapp.com", "fly.dev", "github.io", "githubusercontent.com",
+  "gitlab.io", "googleapis.com", "googleusercontent.com", "googlevideo.com", "herokuapp.com", "llnwd.net",
+  "myshopify.com", "netlify.app", "ngrok-free.app", "ngrok.io", "onrender.com", "pages.dev", "r2.dev",
+  "trycloudflare.com", "vercel.app", "wasabisys.com", "web.app", "windows.net", "workers.dev"];
+function siteOf(u) {
+  let h = "";
+  try { h = new URL(u).hostname.toLowerCase().replace(/\.$/, ""); } catch { return ""; }
+  if (!h || h.includes(":") || h.startsWith("[") || /^[0-9.]+$/.test(h)) return h;
+  if (SHARED_DOMAINS.some(d => h === d || h.endsWith("." + d))) return h;
+  const p = h.split(".");
+  const n = p.length >= 3 && p[p.length - 1].length === 2 && GENERIC_SLD.includes(p[p.length - 2]) ? 3 : 2;
+  return p.slice(-n).join(".");
+}
+
 async function castCurrentTab() {
   if (!selectedId) return;
   const dev = deviceMap.get(selectedId) && deviceMap.get(selectedId).device;
@@ -1095,10 +1119,16 @@ async function castCurrentTab() {
     // a direct file or a DASH manifest in it would be served through the wrong proxy.
     if (isHlsPlaylist(supplied)) medias = JSON.stringify([supplied]);
     // Carry over the headers the sniffer captured on this tab. A host that checks Referer or Origin
-    // refuses a request arriving without them, so the address alone is not enough to fetch it.
+    // refuses a request arriving without them, so the address alone is not enough to fetch it. The
+    // Cookie goes along only from a source of the same site as the address: a browser sends a site's
+    // cookies to that site alone.
     const det = await browser.runtime.sendMessage({ cmd: "getDetected", tabId: tb.id }).catch(() => null);
-    const seen = (det && det.sources || []).find(s => s.headers && Object.keys(s.headers).length);
-    headers = JSON.stringify((seen && seen.headers) || {});
+    const withHeaders = (det && det.sources || []).filter(s => s.headers && Object.keys(s.headers).length);
+    const sameSite = withHeaders.find(s => siteOf(s.url) === siteOf(supplied));
+    const seen = sameSite || withHeaders[0];
+    const hs = Object.assign({}, (seen && seen.headers) || {});
+    if (!sameSite) for (const k of Object.keys(hs)) if (k.toLowerCase() === "cookie") delete hs[k];
+    headers = JSON.stringify(hs);
   } else if (!isSupported(url)) {
     // unknown site -> use the media the background sniffer captured. Prefer the HLS sources (the helper
     // casts the master among them); fall back to any single sniffed source (e.g. a direct file).

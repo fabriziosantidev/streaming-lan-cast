@@ -51,6 +51,7 @@ import gzip
 import hashlib
 import html
 import http.server
+import ipaddress
 import json
 import os
 import re
@@ -179,12 +180,12 @@ _PDEATHSIG = _set_pdeathsig if _LIBC is not None else None
 
 
 def _streamlink_cmd(*args):
-    """Command to run streamlink. As a frozen .exe there's no `python -m streamlink`, so
-    re-invoke this same executable with a shim flag that dispatches to the bundled
-    streamlink CLI (handled at the top of main())."""
+    """Command to run streamlink: this same program with a shim flag that dispatches to the
+    streamlink CLI (handled at the top of main()). The shim keeps each replayed Cookie to the site
+    it was captured on. A frozen .exe needs it in any case, since it has no `python -m streamlink`."""
     if FROZEN:
         return [sys.executable, "--__sl", *args]
-    return [sys.executable, "-m", "streamlink", *args]
+    return [sys.executable, os.path.abspath(__file__), "--__sl", *args]
 
 
 def _child_python():
@@ -214,7 +215,9 @@ def log(msg):
             pass
         # create owner-only (0600): the log lives in the shared temp dir and can carry media
         # URLs, so don't leave it world-readable for other local users.
-        fd = os.open(LOGFILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        fd = os.open(LOGFILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        if not IS_WIN:
+            os.fchmod(fd, 0o600)   # an existing log may have been created readable by others
         with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%H:%M:%S')} [{os.getpid()}] [{HELPER_VERSION}] {msg}\n")
     except Exception:
@@ -257,9 +260,24 @@ def _install_safe_url_opener():
               # carry cookies across fetches: a tokenized HLS playlist often sets a session cookie
               # that its segments need. Without this the segments 404/403 (the cast HLS proxy
               # fetches them itself, unlike the DLNA path where streamlink keeps the session).
-              urllib.request.HTTPCookieProcessor()):
+              urllib.request.HTTPCookieProcessor(), _CookieScopeHandler()):
         opener.add_handler(h)
     urllib.request.install_opener(opener)
+
+
+class _CookieScopeHandler(urllib.request.BaseHandler):
+    """Keeps each captured Cookie pair to its own site on every urllib request, including the
+    request that follows a redirect (urllib carries a request's headers over to the address it is
+    redirected to). It runs before the cookie processor, which only adds the jar's cookies when no
+    Cookie is left."""
+    handler_order = 400
+
+    def http_request(self, req):
+        for hdrs in (req.headers, req.unredirected_hdrs):
+            _scope_headers(req.full_url, hdrs)
+        return req
+
+    https_request = http_request
 
 
 # --- PID management and proxy liveness ---------------------------------------
@@ -409,13 +427,21 @@ def save_cast_state(d, grace_until=0.0):
         tmp = STATEFILE + ".tmp"
         rec = {k: d.get(k, "") for k in _CAST_SNAP_FIELDS}
         rec["media"] = d.get("media", "")        # sniffed direct media URL (generic-site casts)
-        rec["headers"] = d.get("headers", []) or []
+        # The replay headers are saved without the Cookie, since the file outlives the cast. A cast
+        # recovered after a restart that needs the cookie has to be cast again from the popup.
+        rec["headers"] = [x for x in (d.get("headers") or []) if x.split("=", 1)[0].strip().lower() != "cookie"]
         rec["kind"] = d.get("kind", "dlna")      # dlna (SOAP) vs cast (Chromecast) target
         rec["cast"] = d.get("cast") or {}        # cast device details (port/uuid/name/model)
         for k in ("hold", "ladder", "opts"):
             rec[k] = d.get(k) or _empty_cast_state()[k]
         rec["grace_until"] = grace_until   # survive a restart that lands mid quality-recast
-        with open(tmp, "w", encoding="utf-8") as f:
+        # Owner-only, and never through a link someone else left at that name in a shared temp dir.
+        try:
+            os.remove(tmp)   # a leftover would keep whatever mode it was created with
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(rec, f)
         os.replace(tmp, STATEFILE)   # atomic
     except Exception as e:
@@ -520,12 +546,34 @@ def _avtransport_control_url(desc_xml, base_url):
     return None
 
 
+# Device descriptions are read with no redirect handler. A description that answers with a
+# redirect is not followed, and the device is not taken as a renderer.
+_DESC_OPENER = urllib.request.OpenerDirector()
+for _h in (urllib.request.ProxyHandler({}), urllib.request.UnknownHandler(), urllib.request.HTTPHandler(),
+           urllib.request.HTTPSHandler(), urllib.request.HTTPErrorProcessor(),
+           urllib.request.HTTPDefaultErrorHandler()):
+    _DESC_OPENER.add_handler(_h)
+
+
+def _local_device_location(location, sender):
+    """Whether an SSDP answer's LOCATION may be read: an http(s) url whose host is the address the
+    answer came from, and that address a private or link-local one (not loopback)."""
+    try:
+        u = urllib.parse.urlsplit(location)
+        if u.scheme not in ("http", "https") or u.hostname != sender:
+            return False
+        ip = ipaddress.ip_address(sender)
+        return (ip.is_private or ip.is_link_local) and not ip.is_loopback and not ip.is_unspecified
+    except ValueError:
+        return False
+
+
 def _parse_dlna_device(location):
     """Fetch a UPnP device description and return a device dict if it's an
     AVTransport-capable MediaRenderer; else None."""
     try:
-        with urllib.request.urlopen(location, timeout=4) as r:
-            xml = r.read().decode("utf-8", "replace")
+        with _DESC_OPENER.open(location, timeout=4) as r:
+            xml = r.read(1 << 20).decode("utf-8", "replace")
     except Exception:
         return None
     ctrl = _avtransport_control_url(xml, location)
@@ -571,7 +619,8 @@ def _primary_multicast_ip():
 
 
 def _ssdp_search(src_ip, timeout):
-    """One SSDP M-SEARCH from src_ip ('' = default NIC); return a set of LOCATION URLs."""
+    """One SSDP M-SEARCH from src_ip ('' = default NIC); return a set of LOCATION URLs, each one
+    naming the local address of the device that sent it."""
     msg = (
         "M-SEARCH * HTTP/1.1\r\n"
         "HOST: 239.255.255.250:1900\r\n"
@@ -598,12 +647,28 @@ def _ssdp_search(src_ip, timeout):
                 break
             m = re.search(r"LOCATION:\s*(\S+)", data.decode("utf-8", "replace"), re.I)
             if m:
-                locs.add(m.group(1).strip())
+                loc = m.group(1).strip()
+                if _local_device_location(loc, _addr[0]):
+                    locs.add(loc)
+                else:
+                    _disc_skip(loc, _addr[0])
     except OSError as e:
         _disc_note("ssdp", e)
     finally:
         s.close()
     return locs
+
+
+_DISC_SKIPPED = set()
+
+
+def _disc_skip(location, sender):
+    """Log an SSDP answer whose LOCATION is not http(s), or names another host or a non-local one.
+    Each sender and LOCATION is logged once, up to 64 of them."""
+    key = (sender, location[:200])
+    if key not in _DISC_SKIPPED and len(_DISC_SKIPPED) < 64:
+        _DISC_SKIPPED.add(key)
+        log(f"discover: skipped an answer from {sender}: its description is at {_redact_url(location)[:80]}")
 
 
 def discover_dlna_renderers(timeout=1.8):
@@ -901,6 +966,124 @@ def parse_replay_headers(raw):
         if len(out) >= 6:
             break
     return out
+
+
+# A replayed Cookie was captured on one request, to one site, and a browser sends it to that site
+# alone. _COOKIE_SITES maps each captured name=value pair to the sites it may go to, and every HTTP
+# client the helper uses (requests, urllib, curl_cffi, and streamlink through the shim) leaves those
+# pairs out of a request to any other site, redirects included. A pair the helper was never handed
+# (one a response set, for instance) is left alone. The control server sets the map for each cast
+# from the url the extension captured the headers on, and the processes it starts for that cast
+# take it from the environment as it stands, so a source the cast moves to later does not widen it.
+_COOKIE_SITES = {}
+_GENERIC_SLD = {"ac", "biz", "co", "com", "edu", "go", "gob", "gov", "info", "int", "ltd", "me", "mil",
+                "ne", "net", "nic", "nom", "or", "org", "plc", "sch"}
+# Domains under which unrelated parties each get their own host name (CDNs, object storage, static
+# hosting). Under these the site is the full host name, the way the browser's public suffix list
+# treats shared domains.
+_SHARED_DOMAINS = ("akamai.net", "akamaihd.net", "akamaized.net", "amazonaws.com", "appspot.com",
+                   "azureedge.net", "azurefd.net", "b-cdn.net", "backblazeb2.com", "blogspot.com",
+                   "cdn77.org", "cloudflarestorage.com", "cloudfront.net", "digitaloceanspaces.com",
+                   "edgekey.net", "edgesuite.net", "fastly.net", "fastlylb.net", "firebaseapp.com",
+                   "fly.dev", "github.io", "githubusercontent.com", "gitlab.io", "googleapis.com",
+                   "googleusercontent.com", "googlevideo.com", "herokuapp.com", "llnwd.net",
+                   "myshopify.com", "netlify.app", "ngrok-free.app", "ngrok.io", "onrender.com",
+                   "pages.dev", "r2.dev", "trycloudflare.com", "vercel.app", "wasabisys.com",
+                   "web.app", "windows.net", "workers.dev")
+
+
+def _site_of(url):
+    """The site a url belongs to, as near to the browser's rule as a short list allows: the last two
+    labels of its host name, or the last three under a two-letter country code whose second level
+    is a generic one (example.co.uk, example.com.ar). Under a shared domain (see _SHARED_DOMAINS),
+    and for a host written as an IP address, the site is the host itself. popup.js groups addresses
+    the same way; keep the two in step."""
+    try:
+        h = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+    if not h or ":" in h or re.fullmatch(r"[0-9.]+", h):
+        return h
+    if any(h == d or h.endswith("." + d) for d in _SHARED_DOMAINS):
+        return h
+    p = h.split(".")
+    n = 3 if len(p) >= 3 and len(p[-1]) == 2 and p[-2] in _GENERIC_SLD else 2
+    return ".".join(p[-n:])
+
+
+def _cookie_pairs(headers):
+    """The name=value pairs of the Cookie among headers (a mapping, or 'Name=Value' strings)."""
+    items = headers.items() if isinstance(headers, dict) else (h.split("=", 1) for h in (headers or []) if "=" in h)
+    out = []
+    for k, v in items:
+        if k.strip().lower() == "cookie":
+            out += [x.strip() for x in v.split(";") if x.strip()]
+    return out
+
+
+def _set_cookie_scope(url, headers):
+    """Scope the Cookie among headers, captured on a request to url, to url's site, for this process
+    and the processes it starts (through SLC_COOKIE_SITES). Replaces any scope set before."""
+    site = _site_of(url)
+    _COOKIE_SITES.clear()
+    for pair in _cookie_pairs(headers) if site else []:
+        _COOKIE_SITES[pair] = {site}
+    if _COOKIE_SITES:
+        os.environ["SLC_COOKIE_SITES"] = json.dumps({k: sorted(v) for k, v in _COOKIE_SITES.items()})
+    else:
+        os.environ.pop("SLC_COOKIE_SITES", None)
+
+
+def _load_cookie_sites():
+    """Take the map of captured Cookie pairs a parent process handed down in the environment."""
+    try:
+        for k, v in json.loads(os.environ.get("SLC_COOKIE_SITES") or "{}").items():
+            _COOKIE_SITES.setdefault(k, set()).update(v)
+    except Exception:
+        pass
+
+
+def _scoped_cookie(url, value):
+    """The Cookie header value to send to url: value without the captured pairs that belong to
+    another site ('' when nothing is left)."""
+    if not value or not _COOKIE_SITES:
+        return value
+    site = _site_of(url)
+    kept = [p for p in (x.strip() for x in value.split(";"))
+            if p and (p not in _COOKIE_SITES or site in _COOKIE_SITES[p])]
+    return "; ".join(kept)
+
+
+def _scope_headers(url, headers):
+    """Apply _scoped_cookie to a headers mapping in place (any capitalisation of Cookie), dropping
+    the header when nothing is left. Returns the mapping."""
+    if not headers or not _COOKIE_SITES:
+        return headers
+    for k in [k for k in headers if str(k).lower() == "cookie"]:
+        v = _scoped_cookie(url, headers[k])
+        if v:
+            headers[k] = v
+        else:
+            del headers[k]
+    return headers
+
+
+def _install_cookie_scope():
+    """Have every request the requests library sends, streamlink's included, pass through
+    _scope_headers on its way out, so a redirect to another site is covered as well."""
+    try:
+        import requests.adapters as _ra
+    except Exception:
+        return
+    if getattr(_ra.HTTPAdapter.send, "_slc_scoped", False):
+        return
+    _send = _ra.HTTPAdapter.send
+
+    def send(self, request, *a, **kw):
+        _scope_headers(request.url, request.headers)
+        return _send(self, request, *a, **kw)
+    send._slc_scoped = True
+    _ra.HTTPAdapter.send = send
 
 
 _QUALITY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")   # must start alphanumeric (no leading '-')
@@ -1560,7 +1743,7 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
             r = _sess.get(url, headers=HDRS, stream=True, timeout=timeout)
             if r.status_code in (403, 410) and _cffi_sess() is not None:
                 r.close()
-                hdrs = {k: v for k, v in HDRS.items() if k.lower() not in _IMPERSONATE_OWNS}
+                hdrs = _scope_headers(url, {k: v for k, v in HDRS.items() if k.lower() not in _IMPERSONATE_OWNS})
                 r = _cffi_sess().get(url, headers=hdrs, stream=True, timeout=timeout, impersonate="chrome")
             if r.status_code >= 400:
                 code = r.status_code; r.close(); raise _UpstreamError(code)
@@ -1573,7 +1756,7 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
             r = _sess.get(url, headers=h, stream=True, timeout=timeout)
             if r.status_code in (403, 410) and _cffi_sess() is not None:
                 r.close()
-                ch = {k: v for k, v in h.items() if k.lower() not in _IMPERSONATE_OWNS}
+                ch = _scope_headers(url, {k: v for k, v in h.items() if k.lower() not in _IMPERSONATE_OWNS})
                 r = _cffi_sess().get(url, headers=ch, stream=True, timeout=timeout, impersonate="chrome")
             return r.status_code, r.headers, r.iter_content(65536), r
     except ImportError:
@@ -2922,8 +3105,11 @@ def _refresh_ytdlp():
     out-of-date yt-dlp resolves: its CDN serves the first stretch of a VOD and then refuses every
     further range, so a cast dies part-way in. A helper installed months ago needs a newer yt-dlp
     than it shipped with. The frozen Windows build has no pip, and its bundled yt-dlp.exe is
-    replaced by the installer on each release, so it sits this out."""
+    replaced by the installer on each release, so it sits this out. SLC_AUTO_UPDATE=0 turns it
+    off, as it does the helper's own updates."""
     if getattr(sys, "frozen", False) or not _ytdlp_cmd():
+        return
+    if os.environ.get("SLC_AUTO_UPDATE", "").strip() == "0":
         return
     try:
         if time.time() - os.path.getmtime(YTDLP_STAMP) < 7 * 86400:
@@ -3383,7 +3569,12 @@ def serve_control(port):
         # (SLC_HEADERS), not argv, so credentials stay out of /proc/<pid>/cmdline.
         cmd = ([sys.executable] + extra) if FROZEN else [_child_python(), self_script] + extra
         try:
-            out = open(PROXY_LOG, "w")   # capture the proxy's [cast] logs (retries, restarts, stop reason)
+            # capture the proxy's [cast] logs (retries, restarts, stop reason); owner-only, never
+            # through a symlink left at that name
+            out = os.fdopen(os.open(PROXY_LOG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                                    | getattr(os, "O_NOFOLLOW", 0), 0o600), "w")
+            if not IS_WIN:
+                os.fchmod(out.fileno(), 0o600)
         except OSError:
             out = subprocess.DEVNULL
         kw = dict(stdin=subprocess.DEVNULL, stdout=out,
@@ -3558,6 +3749,7 @@ def serve_control(port):
             media = (q.get("media", [""])[0]).strip()      # a single sniffed media URL (fallback)
             medias_raw = (q.get("medias", [""])[0]).strip()  # all sniffed HLS URLs (JSON): understand + cast the master
             headers = parse_replay_headers(q.get("headers", [""])[0])
+            _set_cookie_scope(media or url, headers)   # the headers were captured on the sniffed media; with none, scope them to url
             media_probed = False
             medias = []                                    # sniffed sibling playlists (fallbacks for the proxy)
             src_kind, src_vod, src_ll = "", False, False   # the classifier's verdict -> the proxy skips re-probing
@@ -4430,6 +4622,7 @@ def _cf_get(url, headers=None, timeout=12):
     installed, since some hosts answer a plain client with a bot check; falls back to urllib."""
     h = {"User-Agent": "Mozilla/5.0", "Accept": "application/json, text/plain, */*"}
     h.update(headers or {})
+    _scope_headers(url, h)
     try:
         from curl_cffi import requests as _cr
         r = _cr.get(url, headers=h, timeout=timeout, impersonate="chrome")
@@ -6174,6 +6367,8 @@ def run_cast(args):
             hdr_map[k] = v
 
     source_url = args.media_url or args.url
+    if not args.managed:
+        _set_cookie_scope(source_url, hdr_map)   # run by hand: the headers were given for this url
     if not source_url:
         log("cast: no source URL to proxy")
         _safe_unlink(PIDFILE); clear_cast_state(); os._exit(1)
@@ -6328,7 +6523,12 @@ def run_cast(args):
         if (_src_cls[0] == "file" and _src_cls[2] in ("mp4", "m4v", "mov")
                 and _mp4_moov_at_end(source_url, hdr_map)):
             _rf = tempfile.mkdtemp(prefix="slc-ff-")
-            _ff = _start_file_remux(source_url, hdr_map, _rf)
+            # ffmpeg reads the file through a loopback relay that fetches it with the replayed
+            # headers, so they stay off ffmpeg's command line and the Cookie keeps to its site.
+            _relay = ThreadingHTTPServer(("127.0.0.1", 0), make_hls_proxy(source_url, hdr_map, tv="127.0.0.1",
+                                                                       media_kind="file"))
+            threading.Thread(target=_relay.serve_forever, daemon=True).start()
+            _ff = _start_file_remux(f"http://127.0.0.1:{_relay.server_address[1]}/live.{_src_cls[2]}", {}, _rf)
             if _ff:
                 _yt_dir, _yt_ff = _rf, _ff
                 log("cast: direct MP4 is not fast-start (moov at end) -> ffmpeg HLS remux")
@@ -7295,6 +7495,8 @@ def run_proxy(args):
     # sits in this process's or streamlink's argv (/proc/<pid>/cmdline is world-readable).
     hdrs = [h for h in os.environ.get("SLC_HEADERS", "").split("\n") if h]
     hdrs += list(args.add_header or [])
+    if not args.managed:
+        _set_cookie_scope(args.media_url or args.url, hdrs)   # run by hand: the headers were given for this url
     cfg = _write_header_config(hdrs)
     if cfg:
         extra_sl += ["--config", cfg]
@@ -7360,13 +7562,22 @@ def run_proxy(args):
 
 
 def main():
-    # frozen build acting as streamlink: `<exe> --__sl <streamlink args...>` -> run the bundled CLI
-    if FROZEN and len(sys.argv) > 1 and sys.argv[1] == "--__sl":
+    # acting as streamlink: `<helper> --__sl <streamlink args...>` runs the streamlink CLI with each
+    # replayed Cookie kept to the site it was captured on
+    if len(sys.argv) > 1 and sys.argv[1] == "--__sl":
         sys.argv = ["streamlink"] + sys.argv[2:]
+        _load_cookie_sites()
+        _install_cookie_scope()
         from streamlink_cli.main import main as _sl_main
         sys.exit(_sl_main())
 
+    if not IS_WIN:
+        # Everything the helper writes (its log, the cast state, the temp files it serves from) is
+        # for this user alone; most of it sits in a temp dir other users can list.
+        os.umask(0o077)
     _install_safe_url_opener()   # http(s) only for every urllib fetch (no file://, no ftp://)
+    _load_cookie_sites()
+    _install_cookie_scope()
     ap = argparse.ArgumentParser()
     ap.add_argument("url", nargs="?", default=DEFAULT_URL, help="stream page URL (any site streamlink supports)")
     ap.add_argument("--tv", default=DEFAULT_TV, help="DLNA renderer IP (the extension sets this per device)")

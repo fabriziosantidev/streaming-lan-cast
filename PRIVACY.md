@@ -1,6 +1,6 @@
 # Streaming LAN Cast: Privacy Policy
 
-_Last updated: 2026-06-26_
+_Last updated: 2026-12-01_
 
 **Short version:** Streaming LAN Cast does not collect, store, sell, or transmit any of your
 personal data to the developer or to any third party. Everything it does stays on
@@ -32,9 +32,13 @@ navigation, tab close, or when you revoke the permission):
   protected stream.
 
 This capture happens only while source detection is enabled. The collected URLs and
-headers (including any Cookie) are sent only to your local helper, are used solely to
-fetch the stream you chose to cast, and never leave your computer. You can turn source
-detection off at any time by removing the permission.
+headers (including any Cookie) are handed only to your local helper and are used solely to
+fetch the stream you chose to cast. The helper sends a captured Cookie only to the site it
+was captured on, as your browser would, and never to another site the stream points to or
+redirects to. When you cast an address you pasted, the Cookie goes along only if the
+address belongs to the same site as the source it was captured from. You can turn source
+detection off at any time by removing the permission; that also clears everything captured
+under it.
 
 ## Where that data goes
 
@@ -75,11 +79,18 @@ the casting. The helper:
   helper from the project's GitHub releases if you have turned on automatic updates
   in the extension's Options or when you click "Update it" on the popup's new-version
   notice. Those requests carry only the helper's version, in the User-Agent.
+- upgrades its copy of [yt-dlp](https://github.com/yt-dlp/yt-dlp) from the Python Package
+  Index once a week, whether or not automatic updates are on, because YouTube stops serving
+  streams to an old yt-dlp. Setting the environment variable `SLC_AUTO_UPDATE=0` turns this off.
+  The helper from the Windows installer skips this step: the installer ships its own yt-dlp and
+  replaces it with each release.
 
 These connections are made by your own machine, to destinations you choose, and are
 under your control. The helper does not report anything back to the developer. Its
 authentication token is generated locally and stored only on your machine
-(`~/.streaming-lan-cast/token`).
+(`~/.streaming-lan-cast/token`). While a cast runs, the helper keeps a note of it on your
+machine (what is playing and where), readable only by your user, so a restart can show the
+cast again; the note never holds a Cookie.
 
 ## Permissions, and why each is needed
 

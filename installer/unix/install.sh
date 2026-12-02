@@ -56,9 +56,12 @@ ask_yn() {
   case "$ans" in [nN]*) return 1 ;; *) return 0 ;; esac
 }
 
-# Where to fetch files when running WITHOUT a local checkout (i.e. `curl ... | bash`).
-# Override via SLC_REPO_RAW=... to install from a fork.
+# Where to fetch files when running WITHOUT a local checkout (i.e. `curl ... | bash`): the latest
+# release named in the project's version file (see release_files below), or main when it names none.
+# Override via SLC_REPO_RAW=... to install from a fork or from another ref.
 REPO_RAW="${SLC_REPO_RAW:-https://raw.githubusercontent.com/fabriziosantidev/streaming-lan-cast/main}"
+VERSION_URL="${SLC_VERSION_URL:-https://fabriziosantidev.github.io/streaming-lan-cast/version.json}"
+HELPER_SHA=""
 HELPER_URL="${SLC_HELPER_URL:-$REPO_RAW/helper/streaming-lan-cast-helper.py}"
 UNINSTALL_URL="${SLC_UNINSTALL_URL:-$REPO_RAW/installer/unix/uninstall.sh}"
 
@@ -75,6 +78,44 @@ fetch() {
     return 1
   fi
   mv -f "$tmp" "$dst"
+}
+
+# Point HELPER_URL and UNINSTALL_URL at the latest release instead of main. The version file's
+# "update" block gives the release version, the helper's url under that version's tag, and the
+# helper's SHA-256; they are used only when that version equals the file's "helper" field. The
+# downloaded helper must then match that SHA-256 (the installer does not check the block's
+# signature). When the file can't be read or names no usable release, the urls stay on main and the
+# download is not checked. Setting SLC_REPO_RAW or SLC_HELPER_URL skips this step. A fork points
+# SLC_VERSION_URL at its own version file.
+release_files() {
+  [ -z "${SLC_REPO_RAW:-}" ] && [ -z "${SLC_HELPER_URL:-}" ] || return 0
+  local vj="$DATA_DIR/version.json.$$" out
+  if ! fetch "$VERSION_URL" "$vj"; then
+    warn "  could not read the project's version file; installing the helper from main"
+    return 0
+  fi
+  out="$("$PY" - "$vj" <<'PYEOF' 2>/dev/null
+import json, re, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    u = d.get("update") or {}
+    f = (u.get("files") or {}).get("python") or {}
+    url, sha, ver = f.get("url", ""), f.get("sha256", ""), u.get("version", "")
+except Exception:
+    sys.exit(0)
+m = re.fullmatch(r"(https://raw\.githubusercontent\.com/[\w.-]+/[\w.-]+/v%s/)helper/streaming-lan-cast-helper\.py" % re.escape(str(ver)), str(url))
+if ver and ver == d.get("helper") and m and re.fullmatch(r"[0-9a-f]{64}", str(sha)):
+    print(url, sha, m.group(1))
+PYEOF
+)" || out=""
+  rm -f "$vj"
+  if [ -z "$out" ]; then
+    warn "  the version file names no release to install from; installing the helper from main"
+    return 0
+  fi
+  set -- $out
+  HELPER_URL="$1"; HELPER_SHA="$2"
+  UNINSTALL_URL="${SLC_UNINSTALL_URL:-$3installer/unix/uninstall.sh}"
 }
 
 # Bootstrap pip into a venv created without it (systems lacking ensurepip, e.g.
@@ -236,7 +277,13 @@ if [ -f "$HELPER_SRC" ]; then
   say "  installed $HELPER_DST"
 else
   say "  downloading helper"                              # curl|bash install (no checkout)
-  fetch "$HELPER_URL" "$HELPER_DST" || die "could not download the helper from $HELPER_URL"
+  release_files
+  fetch "$HELPER_URL" "$HELPER_DST.new" || die "could not download the helper from $HELPER_URL"
+  if [ -n "$HELPER_SHA" ]; then
+    got="$("$PY" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$HELPER_DST.new")" || got=""
+    [ "$got" = "$HELPER_SHA" ] || { rm -f "$HELPER_DST.new"; die "the downloaded helper does not match the release's SHA-256 and was discarded; any helper already installed is unchanged. Try again later."; }
+  fi
+  mv -f "$HELPER_DST.new" "$HELPER_DST"
   chmod 0644 "$HELPER_DST"
   say "  installed $HELPER_DST"
 fi
