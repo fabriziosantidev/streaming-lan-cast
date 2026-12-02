@@ -6872,6 +6872,10 @@ def run_cast(args):
                 open(PROXY_PLAINRX_FILE, "w").close()
             except OSError:
                 pass
+            # The marker lasts as long as this cast, so a later Stop never quits a default
+            # receiver that another sender opened. At exit it is removed before _quit runs,
+            # which goes by the app id, not the marker.
+            atexit.register(_safe_unlink, PROXY_PLAINRX_FILE)
     if getattr(cc, "app_id", None) != _CAST_RECEIVER_APP:
         log("cast: receiver app did not launch")
         httpd.shutdown(); _safe_unlink(PIDFILE); clear_cast_state(); os._exit(1)
