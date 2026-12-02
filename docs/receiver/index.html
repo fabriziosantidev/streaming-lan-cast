@@ -27,6 +27,8 @@
   #splash img { width: 168px; height: 168px; }
   #splash .nm { color: #e6e6e6; font: 600 30px/1 system-ui, sans-serif; }
   #splash.gone { display: none; }
+  #splash .why { display: none; max-width: 70%; text-align: center; color: #9aa0a8; font: 400 22px/1.4 system-ui, sans-serif; }
+  #splash.refused .why { display: block; }
   /* Held-seek marker riding above the scrubber: where the seek has reached, and one arrow per step.
      It carries its own time because the player's controls fade to a bare bar while a seek runs. */
   #spd { position: fixed; z-index: 15; transform: translate(-50%, -100%);
@@ -41,12 +43,28 @@
 </head>
 <body>
   <cast-media-player></cast-media-player>
-  <div id="splash"><img src="icon-256.png" alt=""><div class="nm">Streaming LAN Cast</div></div>
+  <div id="splash"><img src="icon-256.png" alt=""><div class="nm">Streaming LAN Cast</div><div class="why">This player only opens streams from your local network.</div></div>
   <div id="spd"><span id="spdT"></span><span id="spdA"></span></div>
   <script>
     const NS = 'urn:x-cast:slc';
-    const RX_VERSION = '1.47';
+    const RX_VERSION = '1.57';
     const stats = { stalls: 0, lastError: null };
+    // What this device says it can decode, read once: the display check the cast runtime answers and
+    // the media source's own. A source in a codec the device cannot decode fetches and then never plays.
+    let codecNote = null;
+    function codecSupport() {
+      if (codecNote !== null) return codecNote;
+      const probes = [['h264', 'avc1.4D401F'], ['hev1', 'hev1.1.6.L150.90'], ['hvc1', 'hvc1.1.6.L150.90'], ['av1', 'av01.0.08M.08']];
+      const out = [];
+      for (const [name, c] of probes) {
+        let d = '?', m = '?';
+        try { d = context.canDisplayType('video/mp4', c, 1920, 1080, 60) ? 'y' : 'n'; } catch (e) {}
+        try { m = window.MediaSource && MediaSource.isTypeSupported('video/mp4; codecs="' + c + '"') ? 'y' : 'n'; } catch (e) {}
+        out.push(name + ':' + d + m);
+      }
+      codecNote = out.join(' ');
+      return codecNote;
+    }
     // Budget for the startup nudge below, held here so the load interceptor can refill it without
     // reaching forward to a declaration that has not run yet.
     const nudge = { left: 3, prevT: -1, at: 0, want: 0, starting: false };
@@ -184,10 +202,84 @@
       },
     };
 
+    // True when the url is http or https and its host is written as a local network address: one
+    // of the private ranges, the link-local range, or the shared range an overlay network hands
+    // out. The helper gives every load the computer's own address on that network. The URL parser
+    // rewrites an address given in another notation into dotted form, so the check only has to
+    // match that form.
+    function localUrl(url) {
+      try {
+        const u = new URL(url);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+        const q = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(u.hostname);
+        if (!q) return false;
+        const a = +q[1], b = +q[2];
+        if (a > 255 || b > 255 || +q[3] > 255 || +q[4] > 255) return false;
+        return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+            || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
+      } catch (e) { return false; }
+    }
+    // The receiver opens a cast only when the request names addresses of the local network. The
+    // test covers what a request plays, which is the media of a load, every item of a queue the
+    // load carries, and every item a queue request loads, inserts or updates. For each media it
+    // checks the url, the url of every track that names one, and the url of every break clip.
+    // Media that asks for ads by a VMAP url fails the test, since that url is the ad server's.
+    // The images in a title's metadata are not media, so they are not checked and load from the
+    // url they name. A request that fails the test gets an error back and none of what it names
+    // is fetched. By the time the load interceptor sees a load, the framework has already
+    // unloaded whatever was playing, so the screen says why nothing plays. A helper that follows
+    // the status loads its cast again, and the accepted load takes the notice down. If no load is
+    // accepted within half a minute, the receiver closes. A queue request leaves the screen as it
+    // was, so a refused one shows the notice and starts that half minute only when the player is
+    // idle. A preload is treated like a queue request.
+    function mediaUrl(m) { return (m && (m.contentUrl || m.contentId)) || ''; }
+    function mediaLocal(m) {
+      if (!m || !localUrl(mediaUrl(m)) || m.vmapAdsRequest) return false;
+      for (const t of m.tracks || []) { if (t && t.trackContentId && !localUrl(t.trackContentId)) return false; }
+      for (const c of m.breakClips || []) { if (c && !localUrl(mediaUrl(c))) return false; }
+      return true;
+    }
+    function itemsLocal(items) {
+      if (!items) return true;
+      for (const it of items) { if (it && it.media && !mediaLocal(it.media)) return false; }
+      return true;
+    }
+    function loadLocal(req) {
+      const items = req && req.queueData && req.queueData.items;
+      if (req && req.media ? !mediaLocal(req.media) : !(items && items.length)) return false;
+      return itemsLocal(items);
+    }
+    function refuseLoad(req, kind) {
+      const load = kind === 'LOAD';
+      let idle = true;
+      try { idle = (playerManager.getPlayerState() || 'IDLE') === 'IDLE'; } catch (e) {}
+      noteCmd(kind, req, '!');
+      refused++;
+      if (load || idle) {
+        splash.classList.add('refused');
+        splash.classList.remove('gone');
+        doneSoon('refused', 30000);
+      }
+      try {
+        const M = cast.framework.messages;
+        const err = new M.ErrorData(load || kind === 'PRELOAD' ? M.ErrorType.LOAD_FAILED : M.ErrorType.INVALID_REQUEST);
+        err.reason = M.ErrorReason.INVALID_REQUEST;
+        return err;
+      } catch (e) { return null; }
+    }
+    // A queue request is a message type of its own, which the load interceptor does not see, so
+    // its items are checked here against the same rule as a load when the request arrives.
+    for (const kind of ['QUEUE_LOAD', 'QUEUE_INSERT', 'QUEUE_UPDATE']) {
+      const type = cast.framework.messages.MessageType[kind];
+      if (!type) continue;
+      playerManager.setMessageInterceptor(type, (req) => (itemsLocal(req && req.items) ? req : refuseLoad(req, kind)));
+    }
     // LOAD: a direct media file (video/*, served with byte-range seeking) or a VOD HLS (tagged ?vod=1)
     // plays as a seekable BUFFERED stream; a live source stays LIVE. Headers/token are injected by the
     // helper's proxy, so the player just fetches our CORS-enabled proxy - no per-request auth here.
     playerManager.setMessageInterceptor(cast.framework.messages.MessageType.LOAD, (req) => {
+      if (!loadLocal(req)) return refuseLoad(req, req && req.type === 'PRELOAD' ? 'PRELOAD' : 'LOAD');
+      splash.classList.remove('refused');
       try {
         const m = req.media || {};
         sbs.length = 0;                    // new load -> new MediaSource; drop the old SourceBuffers
@@ -228,7 +320,7 @@
         guardMode = url.indexOf('guard=1') !== -1;
         if (reqSender && reqSender !== LOCAL_SENDER) ownSenders.add(reqSender);
         noteCmd('LOAD', req);
-        clearTimeout(doneTimer);
+        notDone();
         rpMode = replay;
         rpOpenAt = replay ? (Number(req.currentTime) || 0) : 0;
         // A replayed window that ends in a low-latency live (its tail is the live itself) sits as
@@ -312,14 +404,20 @@
 
     // A load that reached its end, or died, leaves the receiver with nothing to play; after a
     // minute and a half of that the receiver closes itself, which takes the session off every
-    // device's cast controls. A new load cancels it.
-    let doneTimer = null;
-    function doneSoon(why) {
+    // device's cast controls. A caller can ask for a shorter wait, and the timer keeps the
+    // earliest closing time asked for. An accepted load or the start of playback cancels it.
+    let doneTimer = null, doneAt = 0;
+    function doneSoon(why, ms) {
+      const at = Date.now() + (ms || 90000);
+      if (doneAt && doneAt <= at) return;
       clearTimeout(doneTimer);
+      doneAt = at;
       doneTimer = setTimeout(() => {
+        doneAt = 0;
         try { stats.lastError = 'closing/' + why; context.stop(); } catch (e) {}
-      }, 90000);
+      }, at - Date.now());
     }
+    function notDone() { clearTimeout(doneTimer); doneAt = 0; }
 
     // telemetry so the helper log shows whether Shaka plays or chokes (and why)
     const EV = cast.framework.events.EventType;
@@ -352,7 +450,7 @@
     });
     playerManager.addEventListener(EV.BUFFERING, () => { stats.stalls++; });
     playerManager.addEventListener(EV.PLAYING, () => {
-      clearTimeout(doneTimer);        // playing again: not done after all
+      notDone();                      // playing again: not done after all
       splash.classList.add('gone');   // hide the loading logo once playback starts
       nudge.starting = false;         // the load's own seek has landed; the playhead is the element's again
       // A load of a replayed window can name a position inside the window, but a live load may
@@ -574,7 +672,9 @@
         stalls: stats.stalls | 0, ver: RX_VERSION, err: stats.lastError || null,
         cmds: cmds.length ? cmds.join(' ') : null, gd: guardMode ? 1 : 0, rej: refused || null,
         sh: senderHook ? 1 : 0,
-        pr: sync.rate !== 1 ? sync.rate : null }); } catch (e) {}
+        pr: sync.rate !== 1 ? sync.rate : null,
+        cd: codecSupport(),
+        ve: (v && v.error) ? (v.error.code + (v.error.message ? ':' + String(v.error.message).slice(0, 60) : '')) : null }); } catch (e) {}
     }, 2000);
 
     // A cast can settle with the playhead on the first buffered sample and never start: the element
