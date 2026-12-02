@@ -168,6 +168,25 @@ LICENSE               PolyForm Noncommercial 1.0.0
 > Note: the helper script is the casting engine; its filename here (`streaming-lan-cast-helper.py`) is neutral by
 > design. If you run a local copy under a different name, it's the same program.
 
+## Terms of use
+
+Streaming LAN Cast is a tool you run on your own computer, for personal use on your own network.
+You choose what to cast, so cast only content you have the right to watch, and follow the terms of
+the site it comes from. The helper refuses a stream protected by DRM (Widevine, PlayReady,
+FairPlay) and does not fetch licenses or keys for one.
+
+This project's Cast player on the TV opens a cast only from an address on your local network,
+which is where the helper serves it, and refuses a load that names any other address.
+
+The Cast App ID `C4B6F8FF` belongs to this project and opens this project's player. A fork or a
+derived project must register its own receiver in the Google Cast console and set its App ID with
+`SLC_CAST_APP_ID`; using this project's App ID from other software is not authorized.
+
+To report a problem with how the project is being used, write to fabriziosantidev@gmail.com.
+
+Google Cast is a trademark of Google LLC. This project is not affiliated with or endorsed by Google,
+or by any site it can cast from.
+
 ## License
 
 [PolyForm Noncommercial 1.0.0](LICENSE) © 2026 Fabrizio Santi. Free for any **noncommercial** use;

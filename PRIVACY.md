@@ -89,8 +89,30 @@ These connections are made by your own machine, to destinations you choose, and 
 under your control. The helper does not report anything back to the developer. Its
 authentication token is generated locally and stored only on your machine
 (`~/.streaming-lan-cast/token`). While a cast runs, the helper keeps a note of it on your
-machine (what is playing and where), readable only by your user, so a restart can show the
-cast again; the note never holds a Cookie.
+machine (what is playing and on which device), readable only by your user, so that the helper
+still knows about the cast after a restart. The note never holds a Cookie.
+
+## The Cast player on your TV
+
+When you cast to a Google Cast device, the device loads this project's player page from
+GitHub Pages and Google's Cast library from Google's servers. If the device does not start
+this project's player, the cast plays on Google's default media player instead, which the
+device loads from Google. GitHub and Google receive those requests as they would any page
+load, with the device's IP address. The project has no access to their logs. Its player page
+carries no analytics or tracking and stores nothing on the device.
+
+This project's player opens a cast only from an address on your local network, which is where
+the helper serves it. It refuses a load whose media, subtitles or ad clips name any other
+address, and fetches nothing from that address. For some sources the helper hands the player a
+manifest, and the TV then fetches the media itself from the site you chose to cast. A cast
+shown with a title card also loads that card's image from the site.
+
+While it plays, this project's player reports its state to the helper over the Cast connection
+on your network: position, buffering, errors, and the last remote-control keys pressed. The
+helper writes this to its log on your computer and sends it nowhere else.
+
+Other devices on your network can see the details of a Cast session: the address of the
+stream on your computer and, if you turned the title card on, the title.
 
 ## Permissions, and why each is needed
 
