@@ -47,7 +47,7 @@
   <div id="spd"><span id="spdT"></span><span id="spdA"></span></div>
   <script>
     const NS = 'urn:x-cast:slc';
-    const RX_VERSION = '1.57';
+    const RX_VERSION = '1.58';
     const stats = { stalls: 0, lastError: null };
     // What this device says it can decode, read once: the display check the cast runtime answers and
     // the media source's own. A source in a codec the device cannot decode fetches and then never plays.
@@ -674,8 +674,23 @@
         sh: senderHook ? 1 : 0,
         pr: sync.rate !== 1 ? sync.rate : null,
         cd: codecSupport(),
-        ve: (v && v.error) ? (v.error.code + (v.error.message ? ':' + String(v.error.message).slice(0, 60) : '')) : null }); } catch (e) {}
+        ve: (v && v.error) ? (v.error.code + (v.error.message ? ':' + String(v.error.message).slice(0, 60) : '')) : null,
+        ps: playStats() }); } catch (e) {}
     }, 2000);
+
+    // The player's own stats on what it plays: the picture size, the bitrate of the streams it
+    // chose, its bandwidth estimate, and the frames decoded and dropped so far. A rendition the
+    // device decodes too slowly drops frames; one the network cannot carry shows an estimate below
+    // the bitrate. Null when the player has no stats or no picture width to report.
+    function playStats() {
+      try {
+        const st = playerManager.getStats && playerManager.getStats();
+        if (!st || !st.width) return null;
+        const kb = (x) => (typeof x === 'number' && isFinite(x)) ? Math.round(x / 1000) : '?';
+        return st.width + 'x' + st.height + '@' + kb(st.streamBandwidth) + 'k est=' + kb(st.estimatedBandwidth)
+          + 'k dec=' + (st.decodedFrames | 0) + ' drop=' + (st.droppedFrames | 0);
+      } catch (e) { return null; }
+    }
 
     // A cast can settle with the playhead on the first buffered sample and never start: the element
     // sits at a position the decoder has nothing to render at, so it waits while the buffer behind it
