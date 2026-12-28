@@ -23,6 +23,8 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayName={#MyAppName}
+UninstallDisplayIcon={app}\{#MyAppExe}
+SetupIconFile={#SourcePath}\streaming-lan-cast.ico
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 
@@ -85,7 +87,7 @@ Source: "{#SourcePath}\..\..\dist\streaming-lan-cast-helper\*"; DestDir: "{app}"
 Source: "{#SourcePath}\run-hidden.vbs"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\run-hidden.vbs"; Comment: "Start the Streaming LAN Cast helper"
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\run-hidden.vbs"; IconFilename: "{app}\{#MyAppExe}"; Comment: "Start the Streaming LAN Cast helper"
 
 [Registry]
 ; autostart the helper (hidden) at login
