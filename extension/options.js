@@ -89,6 +89,25 @@ async function pasteToken() {
   $("token").focus();
 }
 
+// Copies the helper's log, which the helper has already cleared of titles and full addresses.
+async function copyLog() {
+  const s = $("logState");
+  let msg = "optLogFailed";
+  s.textContent = "";
+  try {
+    const { token } = await browser.storage.local.get("token");
+    const r = await fetch(CONTROL + "/log", { cache: "no-store", headers: { [TOKEN_HEADER]: token || "" } });
+    if (r.status === 404) msg = "optLogOld";            // this helper version has no /log
+    if (r.ok) {
+      const { log } = await r.json();
+      await navigator.clipboard.writeText(log);
+      msg = "optLogCopied";
+    }
+  } catch {}
+  s.textContent = browser.i18n.getMessage(msg) || "";
+  s.style.color = msg === "optLogCopied" ? "#16a34a" : "#dc2626";
+}
+
 // match the OS color scheme for native form controls
 document.documentElement.style.colorScheme =
   matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
@@ -97,4 +116,5 @@ localize();
 load();
 $("save").addEventListener("click", save);
 $("paste").addEventListener("click", pasteToken);
+$("copyLog").addEventListener("click", copyLog);
 $("token").addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });

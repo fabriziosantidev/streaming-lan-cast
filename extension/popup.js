@@ -12,6 +12,7 @@ function isSupported(u) {
 const $ = (id) => document.getElementById(id);
 
 let selectedId = null;
+let castingDev = null;   // the device the running cast plays on ({host, name, kind}), for a re-cast to it
 let pickerActive = false;
 let scanTimer = null;
 let statusTimer = null;
@@ -61,9 +62,12 @@ function notify(msg, kind) {       // kind: "" = info, "err" = error
   clearTimeout(noticeTimer);
   noticeTimer = setTimeout(() => { el.hidden = true; }, 7000);
 }
+// why a running cast failed, as /status reports it -> the message shown
+const PERROR_KEY = { expired: "errStreamExpired", unavailable: "errStreamUnavailable",
+  tv_unreachable: "errTvUnreachable", no_play: "errTvNoPlay" };
 // map a /cast failure to a clear message: a known reason -> localized string,
 // otherwise the generic "couldn't cast" plus the helper's detail.
-const FAIL_KEY = { drm: "errDrm", unplayable: "errStreamUnavailable" };
+const FAIL_KEY = { drm: "errDrm", unplayable: "errStreamUnavailable", restarting: "errHelperRestart" };
 function castFailMsg(r) {
   const k = r && FAIL_KEY[r.reason];
   if (k) { const m = t(k); if (m && m !== k) return m; }
@@ -184,11 +188,13 @@ async function init() {
   let status = {};
   try { status = await call("/status"); } catch {}
   if (status.casting) {
-    showCasting(status.name || status.device || "", whatOf(status), status.url, status.quality);
-    refreshPosition();                 // the point on offer, before the first status tick
+    showCasting(status.name || status.device || "", whatOf(status), status.url, status.quality, devOf(status));
+    showMoves(status);
   } else await showPicker();
   startStatusPoll();
 }
+
+let helperInPlace = false;   // the helper can say whether it changed the quality without a new cast
 
 // Prompt when the local helper is behind the latest published version. The helper reports `latest`
 // (and `min_ext`, the minimum extension that helper needs) from the release manifest, so a helper-only
@@ -199,6 +205,7 @@ async function init() {
 function checkHelperVersion(ping) {
   const mm = (v) => { const p = String(v || "").split("."); return (Number(p[0]) || 0) * 1e6 + (Number(p[1]) || 0) * 1e3 + (Number(p[2]) || 0); };
   const helper = ping && ping.version;
+  helperInPlace = mm(helper) >= mm("0.6.5");
   let behind;
   if (ping && ping.latest) {
     const helperOld = !helper || mm(helper) < mm(ping.latest);
@@ -267,6 +274,31 @@ async function syncHelperUpdates(ping) {
 }
 function stopAll() { stopScan(); stopStatusPoll(); }
 
+// Shows the ways the running cast can be moved through: the jumps on offer and the player controls.
+function showMoves(s) {
+  // s.dvr: there is a recording of the broadcast to switch onto, and a live edge to come back to.
+  // s.seekable: the cast carries its own timeline and is asked for another moment of it. "vod" is a
+  // finished video, with no live edge to return to; "replay" is a window over a broadcast.
+  const dv = !!(s.casting && s.dvr);
+  const sk = !!(s.casting && s.seekable && !s.dvr);
+  // A window built over a recording reports both: the recording it came from and the window it
+  // has become, and the window is what the controls move through.
+  const replay = !!(s.casting && s.seekable === "replay");
+  $("rewindRow").hidden = !(dv || sk);
+  // A cast that opened inside a recording because the broadcast is over has no edge to return to.
+  $("backLive").hidden = (sk && s.seekable !== "replay") || !!s.nolive;
+  // A replay offers the window the broadcast itself keeps, and the window travels with it, so all
+  // three controls are points of one thing: its oldest moment, where the page is, and its edge.
+  castReplay = replay;
+  if (replay) $("backLive").hidden = false;
+  if ((dv || sk) && posTick-- <= 0) {   // the page keeps playing, so refresh the point on offer
+    posTick = 2;
+    refreshPosition();
+  }
+  castSeekable = sk;
+  renderPlayer(s);
+  if (!$("player").hidden && !$("goLive").hidden) $("backLive").hidden = true;   // the player has its own
+}
 function startStatusPoll() {
   stopStatusPoll();
   statusTimer = setInterval(async () => {
@@ -279,34 +311,14 @@ function startStatusPoll() {
       suppressUntil = Date.now() + RECAST_SUPPRESS_MS;
       try { await call("/stop"); } catch {}
       try { await browser.storage.session.remove("castQuals"); } catch {}
-      notify(t("errStreamExpired"), "err");
+      notify(t(PERROR_KEY[s.preason] || "errStreamExpired"), "err");
       return showPicker();
     }
-    // Two ways a cast can be moved through. One has a recording of the broadcast to switch onto and
-    // an edge to come back to. The other carries its own timeline and is simply asked for another
-    // moment of itself, which is every finished video and every live stream being replayed: there is
-    // no edge to return to there, so that control stays out of it.
-    const dv = !!(s.casting && s.dvr);
-    const sk = !!(s.casting && s.seekable && !s.dvr);
-    // A window built over a recording reports both: the recording it came from and the window it
-    // has become, and the window is what the controls move through.
-    const replay = !!(s.casting && s.seekable === "replay");
-    $("rewindRow").hidden = !(dv || sk);
-    // A cast that opened inside a recording because the broadcast is over has no edge to return to.
-    $("backLive").hidden = (sk && s.seekable !== "replay") || !!s.nolive;
-    // A replay offers the window the broadcast itself keeps, and the window travels with it, so all
-    // three controls are points of one thing: its oldest moment, where the page is, and its edge.
-    castReplay = replay;
-    if (replay) $("backLive").hidden = false;
-    if ((dv || sk) && posTick-- <= 0) {   // the page keeps playing, so refresh the point on offer
-      posTick = 2;
-      refreshPosition();
-    }
-    castSeekable = sk;
-    if (s.casting && !inCasting) showCasting(s.name || s.device || "", whatOf(s), s.url, s.quality);
+    showMoves(s);
+    if (s.casting && !inCasting) showCasting(s.name || s.device || "", whatOf(s), s.url, s.quality, devOf(s));
     else if (!s.casting && inCasting) { if (Date.now() < suppressUntil) return; showPicker(); }
     else if (s.casting && inCasting) {
-      $("castingName").textContent = s.name || s.device || "";
+      showDevice(s.name || s.device || "");
       $("castingTitle").textContent = whatOf(s);
       // recover the quality dropdown if state arrived after the view was shown (e.g. helper restart)
       if (s.url && s.url !== qCtx.castQuality.url) populateCastQuality(s.url, s.quality);
@@ -385,15 +397,275 @@ async function refreshPosition() {
   } catch {} finally { posBusy = false; }
 }
 
-function showCasting(name, what, url, quality) {
+// ---- player controls: where the cast is, play or pause, and the device's volume. The helper reports
+// them with /status; between two reports the position advances on the popup's own clock. ----
+const player = { now: null, at: 0, timer: null, seeking: false, volBusy: false, hold: {}, volNext: null };
+// After a command, the reports that were on their way still tell the old state: the control keeps what
+// the viewer chose until a report agrees with it, or for a few seconds.
+function held(what, reported, near = 0) {
+  const h = player.hold[what];
+  if (!h) return reported;
+  const same = typeof h.v === "number" ? reported != null && Math.abs(reported - h.v) <= near : reported === h.v;
+  if (same || Date.now() > h.until) { delete player.hold[what]; return reported; }
+  return h.v;
+}
+function holdOn(what, v) { player.hold[what] = { v, until: Date.now() + 6000 }; }
+function command(what, v) {
+  return call(`/control?do=${what}` + (v == null ? "" : `&v=${v}`)).catch(() => notify(t("errNoHelper"), "err"));
+}
+function renderPlayer(s) {
+  const p = (s && s.casting && s.player && s.player.state !== "idle") ? s.player : null;
+  $("player").hidden = !p;
+  player.now = p;
+  if (!p) { player.hold = {}; return; }
+  player.at = Date.now();
+  p.state = held("state", p.state === "buffering" && player.hold.state ? player.hold.state.v : p.state);
+  if (player.hold.pos) {
+    // held as a distance from the end on a window, whose end moves
+    const want = p.live ? p.end - player.hold.pos.v : player.hold.pos.v;
+    if (p.t != null && Math.abs(p.t - want) <= 6 || Date.now() > player.hold.pos.until) delete player.hold.pos;
+    else p.t = want;
+  }
+  const paused = p.state === "paused";
+  $("playBtn").hidden = !p.pause;
+  $("playBtn").querySelector(".i-play").style.display = paused ? "" : "none";
+  $("playBtn").querySelector(".i-pause").style.display = paused ? "none" : "";
+  label("playBtn", paused ? tOr("playLabel", "Play") : tOr("pauseLabel", "Pause"));
+  p.sound = held("sound", p.sound);
+  if (player.hold.sound) p.vol = null;        // the volume reported is still the other equipment's
+  const vol = p.vol != null, gear = p.sounds || [];
+  for (const id of ["muteBtn", "vol", "volNum"]) $(id).hidden = !vol;
+  $("soundBtn").hidden = !gear.length;
+  $("volRow").hidden = !vol && !gear.length;
+  $("soundBtn").classList.toggle("on", !!p.sound);
+  const mine = gear.find(g => g.id === p.sound);
+  label("soundBtn", tOr("soundPick", "Choose what the volume controls") + (mine ? ": " + mine.name : ""));
+  $("soundNote").hidden = vol;
+  $("soundNote").textContent = !mine ? tOr("soundPick", "Choose what the volume controls")
+    : p.soundLost && !player.hold.sound ? t("soundLost", [mine.name]) : mine.name + "…";
+  if (!gear.length) $("soundMenu").hidden = true;
+  if (vol) {
+    p.muted = held("muted", p.muted);
+    p.vol = held("vol", p.vol, 1);
+    if (!player.volBusy) showVolume(p.vol, p.muted);
+  }
+  p.lag = held("lag", p.lag, 4);
+  p.bar = p.end != null && p.t != null && p.end > p.start;
+  $("seek").hidden = !p.bar;
+  $("seek").disabled = !p.seek;
+  $("back10").hidden = $("fwd10").hidden = !(p.bar && p.seek);
+  $("posEnd").hidden = p.live || !p.bar;
+  $("goLive").hidden = !p.live || p.lag == null || !!s.nolive;
+  tickPlayer();
+  if (!player.timer) player.timer = setInterval(tickPlayer, 500);
+}
+// A time as a player's bar writes it: 4:07, 1:13:09.
+function clock(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  const two = (n) => String(n).padStart(2, "0"), h = Math.floor(sec / 3600);
+  return (h ? h + ":" + two(Math.floor(sec % 3600 / 60)) : Math.floor(sec / 60)) + ":" + two(sec % 60);
+}
+function label(id, text) { $(id).title = text; $(id).setAttribute("aria-label", text); }
+// Fills a bar up to its value.
+function fill(id) { $(id).style.setProperty("--v", $(id).value / ($(id).max || 1)); }
+function showVolume(v, muted) {
+  $("vol").value = v;
+  fill("vol");
+  $("volNum").textContent = v;
+  $("muteBtn").querySelector(".i-on").style.display = muted ? "none" : "";
+  $("muteBtn").querySelector(".i-off").style.display = muted ? "" : "none";
+  label("muteBtn", muted ? tOr("unmuteLabel", "Unmute") : tOr("muteLabel", "Mute"));
+}
+function tickPlayer() {
+  const p = player.now;
+  if (!p || player.seeking) return;
+  // the end of a window advances with the broadcast, playing or not
+  const gone = (Date.now() - player.at) / 1000;
+  if (!p.bar) {
+    const lag = p.lag == null ? 0 : p.lag + (p.state === "paused" ? gone : 0);
+    $("posNow").textContent = p.live && p.lag != null ? showEdge(lag, 5) : "";
+    return;
+  }
+  const end = p.end + (p.live ? gone : 0);
+  const at = Math.min(end, Math.max(p.start, p.t + (p.state === "playing" ? gone : 0)));
+  $("seek").max = Math.round(end - p.start);
+  $("seek").value = Math.round(at - p.start);
+  showTimes(at - p.start, end - p.start);
+}
+function showTimes(at, span) {
+  fill("seek");
+  const live = player.now && player.now.live;
+  $("posNow").textContent = live ? showEdge(Math.max(0, span - at), 15) : clock(at);
+  $("posEnd").textContent = clock(span);
+}
+// The live control: a mark while the cast is at the edge, and the way back to it from further than
+// near seconds behind. Returns that distance as text, empty at the edge.
+function showEdge(behind, near) {
+  const on = behind < near;
+  $("goLive").classList.toggle("on", on);
+  $("goLive").querySelector(".lbl").textContent = on ? tOr("backLive", "Live") : tOr("goLive", "Go live");
+  return on ? "" : "-" + clock(behind);
+}
+label("seek", tOr("seekLabel", "Playback position"));
+label("vol", tOr("volumeLabel", "Volume"));
+label("back10", tOr("back10Label", "Back 10 seconds"));
+label("fwd10", tOr("fwd10Label", "Forward 10 seconds"));
+$("playBtn").addEventListener("click", () => {
+  const p = player.now;
+  if (!p) return;
+  const next = p.state === "paused" ? "playing" : "paused";
+  command(next === "paused" ? "pause" : "play");
+  tickPlayer();
+  p.t = p.t == null ? null : p.t + (p.state === "playing" ? (Date.now() - player.at) / 1000 : 0);
+  delete player.hold.state;
+  renderPlayer({ casting: true, player: { ...p, state: next } });
+  holdOn("state", next);
+});
+$("seek").addEventListener("input", () => {
+  player.seeking = true;
+  showTimes(Number($("seek").value), Number($("seek").max));
+});
+$("seek").addEventListener("change", () => {
+  player.seeking = false;
+  moveTo(Number($("seek").value));
+});
+$("back10").addEventListener("click", () => { moveTo(Number($("seek").value) - 10, 400); });
+$("fwd10").addEventListener("click", () => { moveTo(Number($("seek").value) + 10, 400); });
+$("goLive").addEventListener("click", () => {
+  const p = player.now;
+  if (!p || $("goLive").classList.contains("on")) return;
+  if (p.bar) moveTo(Number($("seek").max));
+  else {
+    command("behind", 0);
+    delete player.hold.lag;
+    renderPlayer({ casting: true, player: { ...p, lag: 0 } });
+    holdOn("lag", 2);
+  }
+  if (p.state === "paused") $("playBtn").click();
+});
+// Moves the cast to a point of its bar, in seconds from the start of it. With a wait, in milliseconds,
+// a further move within it takes the place of this one: the device drops its buffer on each jump out
+// of it, so several quick taps go out as one jump.
+let moveTimer = 0, sendMove = null;
+window.addEventListener("pagehide", () => { if (sendMove) sendMove(); });   // a tap still waiting when the popup closes
+function moveTo(sec, wait = 0) {
+  const p = player.now;
+  if (!p || !p.seek) return;
+  const max = Number($("seek").max), at = Math.min(max, Math.max(0, sec)), behind = max - at;
+  clearTimeout(moveTimer);
+  sendMove = () => {
+    clearTimeout(moveTimer);
+    sendMove = null;
+    if (p.live) command("behind", behind < 10 ? 0 : behind); else command("seek", at);
+  };
+  moveTimer = setTimeout(sendMove, wait);
+  delete player.hold.pos;
+  renderPlayer({ casting: true, player: { ...p, t: p.start + at, end: p.live ? p.start + at + behind : p.end } });
+  holdOn("pos", p.live ? behind : at);
+}
+// A dragged volume is sent as it moves, one request at a time, and always ends on the last value.
+async function sendVolume(v) {
+  player.volNext = v;
+  if (player.volBusy) return;
+  player.volBusy = true;
+  while (player.volNext != null) {
+    const next = player.volNext;
+    player.volNext = null;
+    await command("volume", next);
+    await new Promise(r => setTimeout(r, 200));
+  }
+  player.volBusy = false;
+}
+$("vol").addEventListener("input", () => {
+  const v = Number($("vol").value), p = player.now;
+  if (!p) return;
+  if (p.muted) { command("unmute"); holdOn("muted", false); p.muted = false; }
+  p.vol = v;
+  holdOn("vol", v);
+  showVolume(v, false);
+  sendVolume(v);
+});
+// The menu of equipment the volume can belong to: the TV of this cast first, then the rest.
+function drawSoundMenu() {
+  const p = player.now, menu = $("soundMenu");
+  if (!p) return;
+  menu.replaceChildren();
+  for (const g of [{ id: "", name: $("castingName").textContent }, ...(p.sounds || [])]) {
+    const it = qmk("div", "qm-item" + (g.id === (p.sound || "") ? " sel" : ""));
+    it.appendChild(qmk("span", "qm-l", g.name));
+    it.addEventListener("click", () => pickSound(g.id));
+    menu.appendChild(it);
+  }
+}
+async function pickSound(id) {
+  $("soundMenu").hidden = true;
+  const p = player.now;
+  if (!p || id === (p.sound || "")) return;
+  let r;
+  try { r = await call("/sound?id=" + encodeURIComponent(id)); } catch { return notify(t("errNoHelper"), "err"); }
+  if (!r.ok) return notify(t("errNoHelper"), "err");
+  delete player.hold.vol;
+  delete player.hold.muted;
+  renderPlayer({ casting: true, player: { ...p, vol: null, sound: id } });
+  holdOn("sound", id);
+}
+$("soundBtn").addEventListener("click", () => {
+  const menu = $("soundMenu");
+  if (menu.hidden) drawSoundMenu();
+  menu.hidden = !menu.hidden;
+});
+$("muteBtn").addEventListener("click", () => {
+  const p = player.now;
+  if (!p) return;
+  p.muted = !p.muted;
+  command(p.muted ? "mute" : "unmute");
+  holdOn("muted", p.muted);
+  showVolume(p.vol, p.muted);
+});
+
+function devOf(s) { return s && s.device ? { host: s.device, name: s.name || s.device, kind: s.kind || "dlna" } : null; }
+// The device's name, which is cut when it is long; its tooltip says it whole.
+function showDevice(name) {
+  $("castingName").textContent = name;
+  $("castingName").title = name ? tOr("castingTo", "Casting to") + " " + name : "";
+}
+function showCasting(name, what, url, quality, dev) {
   stopScan();
   setLive(true);
-  $("castingName").textContent = name;
+  if (dev) castingDev = dev;
+  showDevice(name);
   $("castingTitle").textContent = what || "";
   $("autoNote").hidden = true;
   $("rxNote").hidden = true;
   populateCastQuality(url || "", quality || "best");
   view("casting");
+  refreshReplaceRow(url || "");
+}
+
+// Whether a page of one of the SUPPORTED sites is a video or a channel, and not its home page, a search
+// or a listing.
+function hasVideo(u) {
+  const { hostname, pathname: p, searchParams } = new URL(u);
+  if (/(^|\.)youtu\.be$/i.test(hostname)) return p.length > 1;
+  if (/(^|\.)youtube\.com$/i.test(hostname)) {
+    return (p === "/watch" && searchParams.has("v")) || /^\/(live|shorts|embed)\/./.test(p) || /\/live\/?$/.test(p);
+  }
+  return /^\/(?!(browse|categories|category|directory|downloads|drops|following|inventory|jobs|p|search|settings|store|subscriptions|turbo|wallet)(\/|$))[\w-]/i.test(p);
+}
+
+// Offer the active tab in place of the running cast, when it is another page with something to cast.
+async function refreshReplaceRow(castUrl) {
+  const row = $("replaceRow");
+  row.hidden = true;
+  const tb = await activeTab();
+  const url = tb.url || "";
+  if (!castingDev || !/^https?:/.test(url) || url === castUrl) return;
+  let castable = isSupported(url) && hasVideo(url);
+  if (!isSupported(url) && tb.id != null) {
+    const det = await browser.runtime.sendMessage({ cmd: "getDetected", tabId: tb.id }).catch(() => null);
+    castable = !!(det && det.sources && det.sources.length);
+  }
+  row.hidden = !castable;
 }
 
 // ---- quality menu: a custom trigger + drill-down (resolution -> codec/range). A native <select>
@@ -528,17 +800,20 @@ async function populateCastQuality(url, current) {
   qRefresh("castQuality");
 }
 
-// change quality while casting. For a streamlink site the helper re-resolves the picked format in place
-// (/quality). For a sniffed site the stream is a fixed per-quality url, so switching means re-casting the
-// picked quality's own url. Only the tab actually on the cast page can rebuild that, so guard on it.
+// change quality while casting. The helper changes it inside the running cast where the source lists its
+// renditions (/quality). Otherwise it re-casts a streamlink site itself. A sniffed site's stream is then a
+// fixed per-quality url, so switching means re-casting the picked quality's own url. Only the tab actually
+// on the cast page can rebuild that, so guard on it.
 async function changeCastQuality(val) {
   const url = qCtx.castQuality.url || "";
   setQSpin(true);
   suppressUntil = Date.now() + RECAST_SUPPRESS_MS;             // cover the helper's ~10s relaunch grace
   try {
     if (url && !isSupported(url)) {
+      const res = helperInPlace ? await call("/quality?value=" + encodeURIComponent(val) + "&hold=1&only=1") : null;
+      if (res && (res.inplace || res.unchanged)) { setTimeout(() => setQSpin(false), 1000); return; }
       const tb = await activeTab();
-      if (tb && tb.url === url) { qCtx.quality.value = val; recastHold = true; await castCurrentTab(); }   // re-cast at the new quality
+      if (tb && tb.url === url) { qCtx.quality.value = val; recastHold = true; await castCurrentTab({ replace: true }); }   // re-cast at the new quality
     } else {
       await call("/quality?value=" + encodeURIComponent(val) + "&hold=1");
     }
@@ -1099,9 +1374,11 @@ function siteOf(u) {
   return p.slice(-n).join(".");
 }
 
-async function castCurrentTab() {
-  if (!selectedId) return;
-  const dev = deviceMap.get(selectedId) && deviceMap.get(selectedId).device;
+// replace: cast this tab in place of the running cast, on the device that cast plays on
+async function castCurrentTab(opts = {}) {
+  const replace = !!opts.replace;
+  const picked = selectedId && deviceMap.get(selectedId) && deviceMap.get(selectedId).device;
+  const dev = replace ? (castingDev || picked) : picked;
   if (!dev) return;
   $("castBtn").disabled = true;
   const tb = await activeTab();
@@ -1198,7 +1475,8 @@ async function castCurrentTab() {
       (castOpts.castOthers ? `&others=1` : ``) +
       (castOpts.castAwake === false ? `&awake=0` : ``) +
       // a quality the viewer picked while casting holds: the helper never steps it down
-      (recastHold ? `&hold=1` : ``);
+      (recastHold ? `&hold=1` : ``) +
+      (replace ? `&replace=1` : ``);
     castFrom = -1; castBehind = 0;      // consumed: a later plain cast opens on the live edge
     recastHold = false;
     const r = await call("/cast", { method: "POST", body });
@@ -1207,7 +1485,8 @@ async function castCurrentTab() {
       // without re-deriving it (the renditions don't change for the life of the cast).
       try { await browser.storage.session.set({ castQuals: { url: r.url || url, manual: !!supplied,
         qualities: supplied ? [] : (qCtx.quality.qualities || []) } }); } catch {}
-      showCasting(r.name || dev.name, whatOf(r) || what, r.url || url, r.quality || quality);
+      showCasting(r.name || dev.name, whatOf(r) || what, r.url || url, r.quality || quality,
+                  { host: dev.host, name: dev.name, kind: dev.kind || "dlna" });
     }
     else { castEnabled(); notify(castFailMsg(r), "err"); }
   } catch (e) {
@@ -1221,11 +1500,19 @@ async function stopCast() {
   await showPicker();
 }
 
-$("castBtn").addEventListener("click", castCurrentTab);
+$("castBtn").addEventListener("click", () => castCurrentTab());
+$("replaceBtn").addEventListener("click", async () => {
+  $("replaceBtn").disabled = true;
+  suppressUntil = Date.now() + RECAST_SUPPRESS_MS;   // the old cast stops before the new one is up
+  qCtx.quality.value = "best"; qCtx.quality.qualities = [];   // the old video's qualities don't apply to this one
+  await castCurrentTab({ replace: true });
+  $("replaceBtn").disabled = false;
+});
 $("quality").addEventListener("click", () => qToggleMenu("quality", () => {}));
 $("castQuality").addEventListener("click", () => qToggleMenu("castQuality", changeCastQuality));
 document.addEventListener("click", (e) => {   // click outside a trigger/menu closes any open menu
-  if (e.target.closest(".qtrig") || e.target.closest(".qmenu")) return;
+  if (e.target.closest(".qtrig") || e.target.closest(".qmenu") || e.target.closest("#soundBtn")) return;
+  $("soundMenu").hidden = true;
   $("qualityMenu").hidden = true; $("castQualityMenu").hidden = true;
 }, true);
 $("enableDetect").addEventListener("click", enableDetection);
@@ -1257,6 +1544,14 @@ $("startAtHere").addEventListener("click", () => {
   if (pageLive) { castBehind = pageBehind; castFrom = -1; } else { castFrom = pagePos; }
   castCurrentTab();
 });
+// A recorded video the device lets the bar move through goes to a moment as the bar does, within the
+// load that is playing. False when this cast is not one, so the caller asks for a load there.
+function jumpTo(sec) {
+  const p = player.now;
+  if (!castSeekable || castReplay || !p || p.live || !p.seek) return false;
+  moveTo(sec);
+  return true;
+}
 // A cast with a recording behind it is switched onto that recording at a moment; one carrying its
 // own timeline is asked for a moment of what it is already playing. Same two points, different verb.
 function rewindTo(sec) {
@@ -1272,12 +1567,14 @@ function rewindFollow(sec) {
 }
 const FROM_THE_TOP = 864000;   // further back than any window reaches, so it lands on its oldest
 $("rewindStart").addEventListener("click", async () => {
+  if (jumpTo(0)) return;
   try { await call(castReplay ? rewindFollow(FROM_THE_TOP) : rewindTo(0)); }
   catch { notify(t("errNoHelper"), "err"); }
 });
 $("rewindHere").addEventListener("click", async () => {
   // A page that answers how far behind the edge it sits names the point by that distance; one that
   // answers only its own time names it by that time, which a window over a recording counts the same way.
+  if (jumpTo(pagePos)) return;
   try { await call(castReplay && castBehindNow > 0 ? rewindFollow(castBehindNow) : rewindTo(pagePos)); }
   catch { notify(t("errNoHelper"), "err"); }
 });

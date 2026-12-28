@@ -86,6 +86,7 @@ DEFAULT_URL = ""           # the extension passes the stream URL per cast
 DEFAULT_TV = ""            # the extension passes the chosen renderer's IP per cast
 DMR_PORT = 9197
 AVT = "urn:schemas-upnp-org:service:AVTransport:1"
+RCS = "urn:schemas-upnp-org:service:RenderingControl:1"
 PIDFILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-proxy.pid")
 STATEFILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-state.json")  # survives --serve restarts
 PROXY_LOG = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-cast.log")  # last cast proxy's output (debug)
@@ -94,10 +95,14 @@ PROXY_CTL_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-proxy-c
 PROXY_NOLIVE_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-nolive")         # proxy->control: this cast has no live edge to return to
 PROXY_SEEK_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-seekable")         # proxy->control: this cast carries its own timeline, so it can be moved through
 PROXY_PLAINRX_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-plainrx")       # proxy->control: this cast plays on Google's default receiver
+PROXY_ANS_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-proxy-ans.json")    # proxy->control: its answer to a quality request
+PROXY_KEEP_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-keep")             # control->proxy: the pid of a proxy whose cast the next one carries on
+PROXY_NOW_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-now.json")          # proxy->control: what the device is playing and where, for the popup's player controls
+PROXY_DO_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-do")                 # control->proxy: the popup's player commands, one file for each kind
 PROXY_LINK_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-link.json")      # proxy->control: the TV takes less than this quality needs
 # The live stream this cast is replaying and where from. Held here because the playlist is served on
 # one thread and re-anchored on another, and both have to agree on which moment the cast starts at.
-_REPLAY = {"anchor": None, "t0": 0.0, "gd": 0, "window": 43200.0,
+_REPLAY = {"anchor": None, "t0": 0.0, "window": 43200.0,
            "live": 0, "at": 0.0, "text": "",
            # a growing recording served as one open window: its media playlist url, the open
            # listing last built from it, when, and the span it covered then
@@ -151,12 +156,15 @@ _PAGE_NOTE = {"last": ""}
 TOKEN_DIR = os.path.join(os.path.expanduser("~"), ".streaming-lan-cast")
 YTDLP_STAMP = os.path.join(TOKEN_DIR, "ytdlp-refreshed")   # touched each time _refresh_ytdlp runs
 TOKEN_FILE = os.path.join(TOKEN_DIR, "token")   # per-install secret shared with the extension
+PUSH_FILE = os.path.join(TOKEN_DIR, "push.json")   # the DLNA push under way: its pid and the renderer's control url
 LOGFILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast.log")   # caster diagnostics (pythonw has no console)
 LOG_MAX = 50 * 1024 * 1024   # at this size the log rotates to LOGFILE.old (fresh log, never mixed with
                              # the old one); disk use stays bounded to ~2x this (current + one .old)
 # Advertised on the HTTP response so the renderer treats it as a LIVE, non-seekable
 # broadcast (OP=00 = no seek; sender-paced / sliding-window live flags).
 DLNA_LIVE_CF = "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=8D500000000000000000000000000000"
+# For a recording: the sender waits while the renderer stops reading, so it can offer a pause.
+DLNA_RECORDED_CF = "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
 MIME = "video/mpeg"
 IS_WIN = os.name == "nt"
 NO_WINDOW = 0x08000000 if IS_WIN else 0   # CREATE_NO_WINDOW on Windows; 0 (no-op) on macOS/Linux
@@ -201,6 +209,37 @@ def _child_python():
     return exe
 
 
+RESTART_EXIT = 75   # nonzero, so launchd (KeepAlive) and systemd (Restart=on-failure) start a fresh helper
+
+
+def _python_gone():
+    """True when the Python this process runs on is no longer on disk, which is what a package
+    manager upgrade (Homebrew moving to a new patch release) leaves behind. Children started from
+    it then fail to run, so the helper has to start over on the interpreter now installed."""
+    if FROZEN:
+        return False
+    base = getattr(sys, "_base_executable", "") or sys.executable
+    for p in (sys.executable, base):
+        if p and not os.path.exists(os.path.realpath(p)):
+            return True
+    return not os.path.isdir(os.path.dirname(os.__file__))   # the stdlib this process loaded
+
+
+def _restart_for_python(after=0.5):
+    """Exit with RESTART_EXIT once `after` seconds pass, so the service manager runs the helper again."""
+    log("helper: its Python was replaced on disk (a package manager update); restarting the helper")
+    def _go():
+        time.sleep(after)
+        try:
+            kill_previous_proxy()
+            _safe_unlink(PIDFILE)
+            clear_cast_state()
+        except Exception:
+            pass
+        os._exit(RESTART_EXIT)
+    threading.Thread(target=_go, daemon=True).start()
+
+
 def log(msg):
     try:
         print(f"[cast] {msg}", flush=True)
@@ -224,6 +263,106 @@ def log(msg):
             f.write(f"{time.strftime('%H:%M:%S')} [{os.getpid()}] [{HELPER_VERSION}] {msg}\n")
     except Exception:
         pass
+
+
+LOG_SHARE_MAX = 60000        # what fits in a GitHub issue
+
+# Log lines that carry a title, a file name or part of the token: what follows the matched part is dropped.
+_LOG_PRIVATE = re.compile(r"(cast: card: |qualities: names=|master: none for |master: (?=\S+ -> )|"
+                          r"auth token loaded: |with url: ).*")
+_LOG_URL = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s'\"<>|]+", re.I)
+_LOG_HOST = re.compile(r"(?<![\w.@/-])(?:[a-z0-9_-]+\.)+[a-z]{2,}(?::\d+)?(?:/[^\s'\"<>|),]*)?", re.I)
+_LOG_IP = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.])")
+_LOG_IP6 = re.compile(r"(?<![\w:])(?:[0-9a-f]{1,4}:){3,7}[0-9a-f:]{1,}", re.I)
+_LOG_FILE = re.compile(r"[^\s'\"<>|=(]*\.(m3u8|mpd|ts|m4s|mp4|m4a|m4v|webm|key|vtt|aac|jpe?g|png|webp)\b(?:\?[^\s'\")]*)?", re.I)
+_LOG_OWN = re.compile(r"/(?:live|window|index|master)\.(?:m3u8|mpd|ts)", re.I)     # paths of the helper's own server
+
+
+def _scrub_log(text, token=""):
+    """Take out of the log whatever shows what was watched or gives access to it: titles, file names,
+    the path and query of every address, the token and the user's name. The site an address belongs to
+    and the name of the TV stay, since a problem often comes down to one of them."""
+    ips = {}
+
+    def private(host):
+        try:
+            a = ipaddress.ip_address(host)
+            return a.is_private or a.is_loopback
+        except ValueError:
+            return host == "localhost"
+
+    def url(m):
+        raw = m.group(0)
+        while raw.lower().startswith(("hls://", "dash://", "httpstream://")):
+            raw = raw.split("://", 1)[1]
+        try:
+            parts = urllib.parse.urlsplit(raw)
+            host = parts.hostname or ""
+            port = f":{parts.port}" if parts.port else ""
+        except ValueError:
+            return "<url>"
+        if _LOG_OWN.fullmatch(parts.path) and private(host):
+            tail = parts.path
+        else:
+            ext = re.search(r"\.(m3u8|mpd|ts|m4s|mp4|webm)$", parts.path, re.I)
+            tail = "/..." + (f"/*{ext.group(0)}" if ext else "")
+        return f"<{parts.scheme}://{host}{port}{tail}>"
+
+    def bare(m):
+        raw = m.group(0)
+        return re.sub(r"/.*", "/...", raw, flags=re.S)
+
+    def ip(m):
+        a = m.group(0)
+        return a if private(a) else f"<ip{ips.setdefault(a, len(ips) + 1)}>"
+
+    home = os.path.expanduser("~")
+    user = os.path.basename(home)
+    out = []
+    for ln in text.splitlines():
+        if token:
+            ln = ln.replace(token, "<token>")
+        ln = _LOG_PRIVATE.sub(r"\1<hidden>", ln)
+        if len(home) > 3:
+            ln = re.sub(re.escape(home), "~", ln, flags=re.I if IS_WIN else 0)
+        ln = _LOG_URL.sub(url, ln)
+        ln = "".join(p if p.startswith("<") and p.endswith(">") else
+                     _LOG_FILE.sub(lambda m: m.group(0) if _LOG_OWN.fullmatch(m.group(0))
+                                   else f"<file.{m.group(1)}>", p)
+                     for p in re.split(r"(<[^<>]*>)", ln))
+        # the <...> placeholders written so far are left as they are
+        ln = "".join(p if p.startswith("<") and p.endswith(">") else
+                     re.sub(r"\b[A-Za-z0-9_-]{32,}(?:[~.][\w.~-]*)?", "<id>",
+                            _LOG_HOST.sub(bare, _LOG_IP6.sub("<ip6>", _LOG_IP.sub(ip, p))))
+                     for p in re.split(r"(<[^<>]*>)", ln))
+        if len(user) > 3:
+            ln = re.sub(rf"(?<!\w){re.escape(user)}(?!\w)", "<user>", ln)
+        out.append(ln)
+    return "\n".join(out)
+
+
+def _shareable_log(token=""):
+    """The end of the helper's log, scrubbed, in a size that can be pasted into a report."""
+    raw = b""
+    for path in (LOGFILE, LOGFILE + ".old"):      # right after an update the log has just started over
+        try:
+            with open(path, "rb") as f:
+                size = f.seek(0, os.SEEK_END)
+                f.seek(max(0, size - LOG_SHARE_MAX * 2))
+                part = f.read()
+        except OSError:
+            continue
+        if size > LOG_SHARE_MAX * 2:
+            part = part.split(b"\n", 1)[-1]       # the first line may be cut
+        raw = part.rstrip(b"\n") + b"\n" + raw
+        if len(raw) >= LOG_SHARE_MAX:
+            break
+    head = f"Streaming LAN Cast helper {HELPER_VERSION}, {sys.platform}, Python {sys.version.split()[0]}\n"
+    body = _scrub_log(raw.decode("utf-8", "replace"), token)
+    room = LOG_SHARE_MAX - len(head)
+    if len(body) > room:
+        body = body[-room:].split("\n", 1)[-1]
+    return head + body
 
 
 def _rotate_log_on_version_change():
@@ -383,12 +522,43 @@ def _pid_is_proxy(pid):
     return bool(cmd) and PROXY_IDENT in cmd and any(f in cmd for f in PROXY_MODE_FLAGS)
 
 
+def _stop_renderer(control_url, wait=2.5):
+    """Stop a DLNA renderer and give it up to wait seconds to say it has. One whose source goes away
+    while it plays takes that for a fault of its network."""
+    try:
+        soap(control_url, "Stop", "<InstanceID>0</InstanceID>", retries=1, timeout=3)
+        until = time.monotonic() + wait
+        while time.monotonic() < until:
+            got = soap(control_url, "GetTransportInfo", "<InstanceID>0</InstanceID>", retries=1, timeout=2)
+            if re.search(r"<CurrentTransportState>(STOPPED|NO_MEDIA)", got):
+                break
+            time.sleep(0.2)
+    except Exception as e:
+        log(f"dlna: the renderer did not take the stop ({type(e).__name__})")
+
+
+def _release_renderer(pid):
+    """Stop the renderer the DLNA push with this pid feeds, before the push ends. False when that
+    process has no push under way, or its renderer was released already."""
+    try:
+        with open(PUSH_FILE, encoding="utf-8") as f:
+            push = json.load(f)
+        if pid is None or push.get("pid") != pid:
+            return False
+        _safe_unlink(PUSH_FILE)
+        _stop_renderer(push["control"])
+        return True
+    except (OSError, ValueError, KeyError, AttributeError):
+        return False
+
+
 def kill_previous_proxy():
     """Stop a cast proxy from a prior run so re-running == resync to live edge. Identity-checked
     so a stale pidfile pointing at a reused PID can't make us signal an unrelated process."""
     pid = _read_pidfile()
     if pid is None or not _pid_is_proxy(pid):
         return
+    _release_renderer(pid)
     if IS_WIN:
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
                        capture_output=True, creationflags=NO_WINDOW)  # no console flash
@@ -409,7 +579,7 @@ def proxy_alive():
 # --- Cast-state persistence --------------------------------------------------
 # Single source of truth for the cast-state shape: the fields a /status or /cast snapshot
 # returns, and the empty/default record. Defined once so adding a field is a one-line edit.
-_CAST_SNAP_FIELDS = ("url", "device", "name", "title", "quality", "auto")
+_CAST_SNAP_FIELDS = ("url", "device", "name", "title", "quality", "auto", "kind")
 
 
 def _empty_cast_state():
@@ -448,6 +618,86 @@ def save_cast_state(d, grace_until=0.0):
         os.replace(tmp, STATEFILE)   # atomic
     except Exception as e:
         log(f"save_cast_state failed: {type(e).__name__}: {e}")
+
+
+def _write_ipc(path, obj):
+    """Write obj to path in one step, so a reader polling the file never sees part of it."""
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        _safe_unlink(tmp)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f)
+        os.replace(tmp, path)
+        return True
+    except OSError as e:
+        log(f"could not write {os.path.basename(path)}: {e}")
+        return False
+
+
+# The popup's player commands and the kind each belongs to. A command replaces one of its own kind
+# that is still waiting, so a dragged control ends where it was let go.
+_PLAYER_CMDS = {"play": "run", "pause": "run", "seek": "move", "behind": "move", "volume": "volume",
+                "mute": "mute", "unmute": "mute"}
+
+
+def _take_player_cmds():
+    """The player commands waiting for this cast, as (command, value) pairs. One left for more than
+    ten seconds is dropped."""
+    out = []
+    for kind in dict.fromkeys(_PLAYER_CMDS.values()):
+        path = f"{PROXY_DO_FILE}-{kind}.json"
+        try:
+            os.replace(path, path + ".now")
+            with open(path + ".now", encoding="utf-8") as f:
+                c = json.load(f)
+            if c.get("do") in _PLAYER_CMDS and abs(time.time() - float(c.get("at") or 0)) < 10:
+                out.append((c["do"], float(c.get("v") or 0)))
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        _safe_unlink(path + ".now")
+    return out
+
+
+def _serve_player(seconds, do, now):
+    """Wait that many seconds, carrying out player commands with do(command, value) as they arrive,
+    and leave now(), what the device is playing, where the control server reads it."""
+    end = time.monotonic() + seconds
+    while True:
+        for cmd, value in _take_player_cmds():
+            log(f"cast: {cmd}" + (f" {value:g}" if cmd in ("seek", "behind", "volume") else "") + " from the popup")
+            try:
+                do(cmd, value)
+            except Exception as e:
+                log(f"cast: {cmd} failed: {type(e).__name__}: {str(e)[:60]}")
+        left = end - time.monotonic()
+        if left <= 0:
+            break
+        time.sleep(min(0.15, left))
+    try:
+        playing = now()
+    except Exception:
+        playing = None
+    if playing:
+        _write_ipc(PROXY_NOW_FILE, {**playing, "at": time.time()})
+
+
+def _playing_now():
+    """What the running cast last left about its playback, with the position brought up to now, or
+    None when it left nothing in the last fifteen seconds."""
+    try:
+        with open(PROXY_NOW_FILE, encoding="utf-8") as f:
+            p = json.load(f)
+        age = time.time() - float(p.pop("at"))
+        if not 0 <= age < 15:
+            return None
+        if p.get("state") == "playing" and p.get("t") is not None:
+            p["t"] = round(p["t"] + age, 1)
+            if p.get("end") and not p.get("live"):
+                p["t"] = min(p["t"], p["end"])
+        return p
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
 
 
 def load_cast_state():
@@ -530,13 +780,13 @@ def secure_token_file():
 # --- DLNA discovery and device description -----------------------------------
 # DLNA device discovery: SSDP M-SEARCH for UPnP MediaRenderers,
 # so the user picks a TV by name instead of hardcoding an IP. No new deps.
-def _avtransport_control_url(desc_xml, base_url):
-    """Extract the AVTransport <controlURL> from a UPnP device description and resolve it
+def _avtransport_control_url(desc_xml, base_url, service="AVTransport", tag="controlURL"):
+    """Extract a service's <controlURL>, or another of its urls, from a UPnP device description and resolve it
     against base_url (handles relative paths and absolute-with-host correctly). Returns an
     absolute control URL or None. Shared by SSDP discovery and the direct --tv path."""
     for block in re.findall(r"<service>(.*?)</service>", desc_xml, re.S):
-        if "AVTransport" in block:
-            m = re.search(r"<controlURL>(.*?)</controlURL>", block, re.S)
+        if service in block:
+            m = re.search(rf"<{tag}>(.*?)</{tag}>", block, re.S)
             if m:
                 ctrl = urllib.parse.urljoin(base_url, m.group(1).strip())
                 # pin to the device's own host: a spoofed/hostile description can't redirect our
@@ -592,6 +842,8 @@ def _parse_dlna_device(location):
         "model": html.unescape(model.group(1).strip()) if model else "",
         "kind": "dlna",
         "control_url": ctrl,
+        "render_url": _avtransport_control_url(xml, location, "RenderingControl") or "",
+        "render_desc": _avtransport_control_url(xml, location, "RenderingControl", "SCPDURL") or "",
     }
 
 
@@ -620,12 +872,12 @@ def _primary_multicast_ip():
         s.close()
 
 
-def _ssdp_search(src_ip, timeout):
-    """One SSDP M-SEARCH from src_ip ('' = default NIC); return a set of LOCATION URLs, each one
-    naming the local address of the device that sent it."""
+def _ssdp_search(src_ip, timeout, to="239.255.255.250"):
+    """One SSDP M-SEARCH from src_ip ('' = default NIC), to every device or to the one at the address
+    given; return a set of LOCATION URLs, each one naming the local address of the device that sent it."""
     msg = (
         "M-SEARCH * HTTP/1.1\r\n"
-        "HOST: 239.255.255.250:1900\r\n"
+        f"HOST: {to}:1900\r\n"
         'MAN: "ssdp:discover"\r\n'
         "MX: 1\r\n"
         "ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n"
@@ -637,8 +889,8 @@ def _ssdp_search(src_ip, timeout):
         if src_ip:
             s.bind((src_ip, 0))
         s.settimeout(0.4)
-        s.sendto(msg, ("239.255.255.250", 1900))
-        s.sendto(msg, ("239.255.255.250", 1900))   # 2 probes; UDP can drop
+        s.sendto(msg, (to, 1900))
+        s.sendto(msg, (to, 1900))   # 2 probes; UDP can drop
         end = time.time() + timeout
         while time.time() < end:
             try:
@@ -720,6 +972,17 @@ def cached_devices():
         return list(_dev_cache)
 
 
+def sound_devices(tv):
+    """The equipment on the network, other than the TV at that address, whose volume the popup can move:
+    [{id, name}]. The one already chosen is listed even when the last scan missed it. Never scans."""
+    with _dev_lock:
+        found = {d["id"]: d["name"] for d in _dev_cache if d.get("render_url") and d.get("host") != tv}
+    pick = _sound_choice(tv)
+    if pick:
+        found.setdefault(pick["id"], pick.get("name") or pick.get("host", ""))
+    return [{"id": i, "name": n} for i, n in sorted(found.items(), key=lambda x: x[1].lower())]
+
+
 def peek_device_by_host(host, kind=""):
     """A discovered device by host WITHOUT triggering a scan (None if unknown). Lets /cast learn
     a target's kind (dlna vs cast) + cast details from the warm cache without blocking. A host
@@ -771,7 +1034,7 @@ def _youtube_meta(url):
         info = json.loads(out.stdout or "")
     except Exception:
         return None
-    if info.get("is_live"):
+    if not info or info.get("is_live"):
         return None
     tree = {}
     for f in info.get("formats") or []:
@@ -1110,6 +1373,17 @@ def _safe_unlink(path):
         pass
 
 
+def _report_cast_error(code, reason):
+    """Record for the control server's /status that the cast failed and why: expired (the
+    source's signed address ran out), unavailable (nothing castable behind the page), tv_unreachable
+    (the TV did not answer) or no_play (the TV never started playing)."""
+    try:
+        with open(PROXY_ERR_FILE, "w", encoding="utf-8") as _ef:
+            json.dump({"code": code, "reason": reason, "ts": time.time()}, _ef)
+    except OSError:
+        pass
+
+
 def _write_header_config(headers):
     """Write replay headers to a PRIVATE (0600) streamlink --config file and return its path
     ('' if none). Credentials (Cookie) then reach streamlink via the config file instead of argv:
@@ -1257,12 +1531,12 @@ def discover_control_url(tv, port):
     return ctrl
 
 
-def soap(control_url, action, inner, retries=3):
+def soap(control_url, action, inner, retries=3, service=AVT, timeout=10):
     body = (
         '<?xml version="1.0" encoding="utf-8"?>'
         '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
         's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>'
-        f'<u:{action} xmlns:u="{AVT}">{inner}</u:{action}>'
+        f'<u:{action} xmlns:u="{service}">{inner}</u:{action}>'
         "</s:Body></s:Envelope>"
     ).encode("utf-8")
     last = None
@@ -1270,8 +1544,8 @@ def soap(control_url, action, inner, retries=3):
         try:
             req = urllib.request.Request(control_url, data=body, method="POST")
             req.add_header("Content-Type", 'text/xml; charset="utf-8"')
-            req.add_header("SOAPAction", f'"{AVT}#{action}"')
-            with urllib.request.urlopen(req, timeout=10) as r:
+            req.add_header("SOAPAction", f'"{service}#{action}"')
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.read().decode("utf-8", "replace")
         except Exception as e:
             last = e
@@ -1295,17 +1569,17 @@ def _didl(url, title, upnp_class, protocol_info):
     )
 
 
-def didl(stream_url, title):
+def didl(stream_url, title, features=DLNA_LIVE_CF):
     cls = "object.item.videoItem.videoBroadcast"
-    proto = f"http-get:*:{MIME}:{DLNA_LIVE_CF}"
+    proto = f"http-get:*:{MIME}:{features}"
     return _didl(stream_url, title, cls, proto)
 
 
-def set_and_play(control_url, url, title):
+def set_and_play(control_url, url, title, features=DLNA_LIVE_CF):
     log("SetAVTransportURI ...")
     soap(control_url, "SetAVTransportURI",
          f"<InstanceID>0</InstanceID><CurrentURI>{html.escape(url)}</CurrentURI>"
-         f"<CurrentURIMetaData>{html.escape(didl(url, title))}</CurrentURIMetaData>")
+         f"<CurrentURIMetaData>{html.escape(didl(url, title, features))}</CurrentURIMetaData>")
     time.sleep(0.8)
     log("Play ...")
     try:
@@ -1321,6 +1595,213 @@ def transport_state(control_url):
         return m.group(1) if m else "?"
     except Exception as e:
         return f"err:{e}"
+
+
+def _hms_seconds(text):
+    """Seconds of a UPnP H:MM:SS time, or None for one the renderer does not give."""
+    m = re.match(r"\s*(\d+):(\d+):(\d+)", text or "")
+    return int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3]) if m else None
+
+
+class _RenderVolume:
+    """A renderer's volume, through its RenderingControl service. It is None until the renderer has
+    said it, and stays None without the service's url. A TV whose sound comes out of other equipment
+    can accept a change and stay where it was: that leaves it None too."""
+    def __init__(self, render_url="", render_desc=""):
+        self.url, self.desc = render_url, render_desc
+        self.top = 0           # the renderer's highest volume, read with the first volume
+        self.volume, self.muted, self.failed = None, False, 0
+        self.said = None       # the level the renderer last reported
+        self.asked = None      # (level, when) of the last change, until a reading confirms it
+        self.lock = threading.Lock()      # a reading never lands on top of a change made during it
+        self.finder = None
+        self.over = False      # nothing more to ask it: it ignores changes, or nobody listens any more
+        self.lost = False      # looked for and not found, or it stopped answering
+
+    def _send(self, action, inner=""):
+        return soap(self.url, action, "<InstanceID>0</InstanceID><Channel>Master</Channel>" + inner,
+                    retries=1, service=RCS, timeout=4)
+
+    def do(self, cmd, value):
+        if self.volume is None:
+            return
+        with self.lock:
+            if cmd == "volume":
+                level = max(0, min(100, int(round(value))))
+                self._send("SetVolume", f"<DesiredVolume>{round(level * self.top / 100)}</DesiredVolume>")
+                self.volume, self.asked = level, (round(level * self.top / 100), time.monotonic())
+            else:
+                self._send("SetMute", f"<DesiredMute>{int(cmd == 'mute')}</DesiredMute>")
+                self.muted = cmd == "mute"
+
+    def _highest(self):
+        """The volume range's maximum in the service's own description, 100 when it gives none."""
+        try:
+            with _DESC_OPENER.open(self.desc, timeout=3) as r:
+                text = r.read(1 << 20).decode("utf-8", "replace")
+            var = re.search(r"<name>\s*Volume\s*</name>(.*?)</stateVariable>", text, re.S)
+            m = re.search(r"<maximum>\s*(\d+)", var[1]) if var else None
+            return int(m[1]) if m and int(m[1]) else 100
+        except Exception:
+            return 100
+
+    def read(self):
+        """Ask the renderer for its volume, until it has failed to answer three times in a row."""
+        if not self.url or self.failed >= 3 or self.over:
+            return
+        try:
+            with self.lock:
+                m = re.search(r"<CurrentVolume>\s*(\d+)", self._send("GetVolume"))
+                self.top = self.top or self._highest()
+                level = int(m[1]) if m else None
+                if self.asked and time.monotonic() - self.asked[1] > 1.5:
+                    if level == self.said and level != self.asked[0]:
+                        log(f"cast: the device took a volume of {self.asked[0]} and stayed at {level}, "
+                            "so its volume is no longer offered")
+                        self.over, self.volume = True, None
+                        return
+                    self.asked = None
+                if self.asked:
+                    return               # just changed: the next reading tells
+                self.said = level
+                self.volume = max(0, min(100, round(level * 100 / self.top))) if m else None
+                m = re.search(r"<CurrentMute>\s*(\w+)", self._send("GetMute"))
+                self.muted = bool(m) and m[1].lower() in ("1", "true")
+            self.failed = 0
+        except Exception:
+            self.failed += 1
+            if self.failed >= 3:
+                self.volume = None
+
+    def _find(self, host, ident):
+        """The renderer with that id, or the one at that host when no id is given, or None."""
+        fits = lambda d: d["render_url"] and (d["id"] == ident if ident else d["host"] == host)
+        near = [d for d in map(_parse_dlna_device, _ssdp_search("", 1.5, to=host)) if d and fits(d)]
+        return next(iter(near), None) or next(filter(fits, discover_dlna_renderers(timeout=2.5)), None)
+
+    def follow(self, host, ident="", known=None):
+        """Find a renderer and keep reading its volume, on a thread of its own. known is where it was
+        last, as (url, description), tried first. Calls after the first do nothing."""
+        if self.finder:
+            return
+        def run():
+            tries, last = 0, known
+            while tries < 3 and not self.over:
+                if last:
+                    self.url, self.desc = last
+                else:
+                    dev = self._find(host, ident)
+                    self.url, self.desc = (dev["render_url"], dev["render_desc"]) if dev else ("", "")
+                last, self.failed = None, 0
+                self.read()
+                if self.volume is not None:
+                    tries, self.lost = 0, False
+                    log(f"cast: volume through the DLNA renderer at {urllib.parse.urlparse(self.url).hostname} ({self.volume})")
+                    while self.failed < 3 and not self.over:
+                        time.sleep(4)
+                        self.read()
+                    continue
+                if known and self.url == known[0] and not tries:
+                    tries = 1
+                    continue               # not there any more: look for it right away
+                tries += 1
+                self.lost = True
+                time.sleep(20 * tries)
+            if not self.over:
+                log("cast: no volume control found for this device")
+        self.finder = threading.Thread(target=run, daemon=True)
+        self.finder.start()
+
+
+def _sound_choice(tv):
+    """The equipment chosen to take the volume while casting to the TV at that address, as {id, name,
+    host, render_url, render_desc}, or {} when the bar moves the TV's own volume."""
+    d = (_read_json(SETTINGS_FILE).get("sound") or {}).get(tv or "")
+    if not isinstance(d, dict) or not d.get("id"):
+        return {}
+    same = all(urllib.parse.urlparse(d.get(k) or "").hostname == d.get("host") for k in ("render_url", "render_desc"))
+    return d if same else {**d, "render_url": "", "render_desc": ""}
+
+
+class _ChosenSound:
+    """The equipment chosen to take the volume of a cast, followed as the choice changes."""
+    def __init__(self, tv):
+        self.tv, self.at, self.id, self.sound = tv, None, "", None
+
+    def now(self):
+        """Its _RenderVolume, or None when the TV's own volume is the one to move."""
+        try:
+            at = os.stat(SETTINGS_FILE).st_mtime_ns
+        except OSError:
+            at = 0
+        if at != self.at:
+            self.at, pick = at, _sound_choice(self.tv)
+            if pick.get("id", "") != self.id:
+                if self.sound:
+                    self.sound.over = True
+                self.id, self.sound = pick.get("id", ""), None
+                if self.id:
+                    self.sound = _RenderVolume()
+                    self.sound.follow(pick.get("host", ""), self.id,
+                                      (pick["render_url"], pick["render_desc"]) if pick.get("render_url") else None)
+        return self.sound
+
+    def report(self, own):
+        """What the popup shows of the volume. own is the TV's _RenderVolume or a (volume, muted) pair."""
+        s = self.now() or own
+        vol, muted, lost = (s.volume, s.muted, s.lost) if isinstance(s, _RenderVolume) else (*s, False)
+        return {"vol": vol, "muted": muted, "sound": self.id, **({"soundLost": True} if self.id and lost else {})}
+
+
+class _DlnaPlayer:
+    """The popup's player controls over a DLNA renderer. The push is one continuous stream, so its
+    position is only shown, and a pause holds for a recording alone."""
+    def __init__(self, control_url, render_url, render_desc, recording):
+        self.control_url, self.recording = control_url, recording
+        host = urllib.parse.urlparse(control_url).hostname
+        self.sound = _RenderVolume(*(u if urllib.parse.urlparse(u).hostname == host else ""
+                                     for u in (render_url, render_desc)))
+        self.chosen = _ChosenSound(host)
+        self.state, self.ticks = "", 0
+        self.pausable = False
+
+    def _can_pause(self):
+        """Whether the renderer takes a pause of this push. One that does not list what it takes is
+        assumed to."""
+        try:
+            got = soap(self.control_url, "GetCurrentTransportActions", "<InstanceID>0</InstanceID>", retries=1)
+        except Exception:
+            return True
+        m = re.search(r"<Actions>(.*?)</Actions>", got, re.S)
+        return not (m and m[1].strip()) or "Pause" in m[1]
+
+    def do(self, cmd, value):
+        if cmd == "pause" and self.recording.value:
+            soap(self.control_url, "Pause", "<InstanceID>0</InstanceID>", retries=1)
+            self.state = "PAUSED_PLAYBACK"
+        elif cmd == "play":
+            soap(self.control_url, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>", retries=1)
+            self.state = "PLAYING"
+        elif cmd in ("volume", "mute", "unmute"):
+            (self.chosen.now() or self.sound).do(cmd, value)
+
+    def now(self):
+        state = {"PLAYING": "playing", "TRANSITIONING": "buffering",
+                 "PAUSED_PLAYBACK": "paused"}.get(self.state)
+        if not state:
+            return None
+        self.ticks += 1
+        if self.ticks % 3 == 1:
+            self.sound.read()
+        length, t = self.recording.value or 0, None
+        if length > 0:
+            m = re.search(r"<RelTime>(.*?)</RelTime>",
+                          soap(self.control_url, "GetPositionInfo", "<InstanceID>0</InstanceID>", retries=1))
+            t = _hms_seconds(m[1]) if m else None
+        if length and self.ticks % 3 == 1:
+            self.pausable = state == "paused" or self._can_pause()
+        return {"state": state, "t": t, "start": 0, "end": length if t is not None else None, "live": not length,
+                "seek": False, "pause": bool(length) and self.pausable, **self.chosen.report(self.sound)}
 
 
 class _TsPace:
@@ -1367,12 +1848,91 @@ class _TsPace:
         self.buf = b[i:]
 
 
-_PUSH = {"sent": 0, "media": 0.0, "queued": 0, "since": 0.0}   # the live push's last state, for the stop log
+# the push's last state, for the stop log; finished: a recording was handed to the TV to its end
+_PUSH = {"sent": 0, "media": 0.0, "queued": 0, "since": 0.0, "finished": False}
+
+
+class _Recording:
+    """Whether the source of a push is a recording, looked up once and remembered. length() is its
+    running time in seconds, -1 for a recording of unknown length, or 0 for a live stream or one
+    that can't be told. known_live and known_vod say what is known before the push."""
+    def __init__(self, target, quality, hdr_map, known_live=False, known_vod=False):
+        self.target, self.quality, self.hdr_map = target, quality, dict(hdr_map or {})
+        self.known_vod = known_vod
+        self.lock = threading.Lock()
+        self.live = known_live        # known for a fact, unlike a source that can't be told
+        self.value = 0 if known_live else None
+        self.features = DLNA_LIVE_CF  # what the push is announced as, the same for as long as it lasts
+
+    def length(self):
+        with self.lock:
+            if self.value is None:
+                try:
+                    self.value = self._look()
+                except Exception as e:
+                    log(f"proxy: could not tell whether the source is a recording ({type(e).__name__})")
+                    self.value = 0
+                if not self.value and self.known_vod:
+                    self.value = -1
+                if self.value:
+                    log("proxy: the source is a recording"
+                        + (f" of {self.value:.0f}s" if self.value > 0 else ""))
+            return self.value
+
+    def outran(self, lead):
+        """Take the source for a recording when it is lead seconds of media ahead of the clock, and
+        say whether it was. A live stream opens with its last few segments at once, so one known to
+        be live has to be much further ahead."""
+        self.length()
+        with self.lock:
+            if lead <= (90 if self.live else 20):
+                return False
+            if self.value == 0:
+                self.value = -1
+                log("proxy: the source outruns the clock, so it is a recording")
+            return True
+
+    def _peek(self, url):
+        """(headers, text) of url. The text is '' for anything that is not a manifest."""
+        h = dict(self.hdr_map)
+        h.setdefault("User-Agent", "Mozilla/5.0")
+        with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=8) as resp:
+            head = resp.read(1024)
+            start = head.lstrip(b"\xef\xbb\xbf \r\n\t")
+            if start.startswith(b"#EXTM3U") or b"<MPD" in head:
+                head += resp.read(8_000_000)
+                return resp.headers, head.decode("utf-8", "replace")
+            return resp.headers, ""
+
+    def _look(self):
+        url = self.target
+        if url.startswith(("hls://", "dash://")):
+            url = url.split("://", 1)[1]
+        hdrs, text = self._peek(url)
+        if not text and "html" in (hdrs.get("Content-Type") or "").lower():
+            url = _resolve_hls(url, self.quality, self.hdr_map)[0]    # a page: ask for its stream
+            if not url:
+                return 0
+            hdrs, text = self._peek(url)
+        if "<MPD" in text:
+            self.live = bool(re.search(r"<MPD\b[^>]*\btype=[\"']dynamic", text))
+            return 0 if self.live else -1
+        if text and "#EXT-X-STREAM-INF" in text:
+            first = next((ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith("#")), "")
+            hdrs, text = self._peek(urllib.parse.urljoin(url, first))
+        if text:
+            if "#EXT-X-ENDLIST" not in text:
+                self.live = True
+                return 0
+            return sum(float(x) for x in re.findall(r"#EXTINF:\s*([\d.]+)", text)) or -1
+        return -1 if hdrs.get("Content-Length") else 0                 # a file has a length
 
 
 # --- Live MPEG-TS HTTP server (DLNA push) ------------------------------------
 # Live HTTP server: serves the stream as non-seekable live, fresh per connect.
-def make_handler(target, quality, sl_flags, extra_sl=(), tv="", hold=0.0, hold_ref=None, remux=""):
+def make_handler(target, quality, sl_flags, extra_sl=(), tv="", hold=0.0, hold_ref=None, remux="",
+                 recording=None):
+    # recording: the source's _Recording, which makes the push end where the recording does.
     # remux: path to ffmpeg, when the source's transport stream is to be rewritten on the way
     # through (a stream carrying no PCR clock, which a television's demuxer may not play for long).
     # hold_ref, if given, is a 1-element list whose value the adaptive monitor mutates at runtime;
@@ -1390,7 +1950,7 @@ def make_handler(target, quality, sl_flags, extra_sl=(), tv="", hold=0.0, hold_r
             self.send_response(200)
             self.send_header("Content-Type", MIME)
             self.send_header("transferMode.dlna.org", "Streaming")
-            self.send_header("contentFeatures.dlna.org", DLNA_LIVE_CF)
+            self.send_header("contentFeatures.dlna.org", recording.features if recording else DLNA_LIVE_CF)
             self.send_header("Accept-Ranges", "none")
             # the TS-mode Cast receiver pulls this with fetch() from its https origin, which
             # enforces CORS (DLNA players don't care; the header is inert for them)
@@ -1431,7 +1991,7 @@ def make_handler(target, quality, sl_flags, extra_sl=(), tv="", hold=0.0, hold_r
             qlock = threading.Lock()
             done = threading.Event()          # set when the source is dead OR the client left
             MAXQ = 64 * 1024 * 1024
-            state = {"grand": 0, "gen": 0, "reader_bytes": 0}
+            state = {"grand": 0, "gen": 0, "reader_bytes": 0, "pos": 0.0, "resumes": 0}
             cmd = _streamlink_cmd(*sl_flags, *extra_sl, "--stdout", "--", target, quality)
 
             def reader():
@@ -1440,8 +2000,12 @@ def make_handler(target, quality, sl_flags, extra_sl=(), tv="", hold=0.0, hold_r
                     state["gen"] += 1
                     errf = tempfile.TemporaryFile()
                     ff = None
+                    run_cmd = cmd
+                    if state["pos"] > 0:      # a recording that broke off carries on from there
+                        run_cmd = _streamlink_cmd(*sl_flags, *extra_sl, "--hls-start-offset",
+                                                  f"{state['pos']:.1f}", "--stdout", "--", target, quality)
                     try:
-                        sl = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf,
+                        sl = subprocess.Popen(run_cmd, stdout=subprocess.PIPE, stderr=errf,
                                               creationflags=NO_WINDOW)
                         if remux:
                             # The stream is rewritten on the way through: same codecs, a fresh
@@ -1466,6 +2030,11 @@ def make_handler(target, quality, sl_flags, extra_sl=(), tv="", hold=0.0, hold_r
                             chunk = out.read(188 * 350)
                             if not chunk:
                                 break                     # streamlink ended -> respawn at live edge
+                            # A recording arrives faster than it plays, so past the cap its
+                            # source waits for the client instead.
+                            if recording and state["reader_bytes"] > MAXQ - len(chunk) and recording.length():
+                                while state["reader_bytes"] > MAXQ // 2 and not done.is_set():
+                                    time.sleep(0.05)
                             with qlock:
                                 Q.append((time.monotonic(), chunk))
                                 state["reader_bytes"] += len(chunk)
@@ -1484,6 +2053,8 @@ def make_handler(target, quality, sl_flags, extra_sl=(), tv="", hold=0.0, hold_r
                             # restart would only leave the player without data for longer.
                             _now = time.monotonic()
                             _ran = _now - _run_t0
+                            if recording and not state.get("ahead") and pace.media > _ran + 20:
+                                state["ahead"] = recording.outran(pace.media - _ran)
                             if _ran >= 15 and _now - _checked >= 5:
                                 _checked = _now
                                 _lag = _ran - pace.media
@@ -1491,7 +2062,7 @@ def make_handler(target, quality, sl_flags, extra_sl=(), tv="", hold=0.0, hold_r
                                     state["paced"] = _now
                                     log(f"proxy: run {state['gen']} delivered {pace.media:.0f}s of media in "
                                         f"{_ran:.0f}s ({seg * 8 / _ran / 1e6:.1f} Mbit/s)")
-                                if _lag > 6 and pace.media > 0 and _now - _warned >= 30:
+                                if _lag > 6 and pace.media > 0 and state["reader_bytes"] < 4 * 1024 * 1024 and _now - _warned >= 30:
                                     _warned = _now
                                     log(f"proxy: the source is starving the player: {pace.media:.0f}s of "
                                         f"media in {_ran:.0f}s ({seg * 8 / _ran / 1e6:.1f} Mbit/s)")
@@ -1529,6 +2100,19 @@ def make_handler(target, quality, sl_flags, extra_sl=(), tv="", hold=0.0, hold_r
                             pass
                     if done.is_set():
                         break
+                    length = recording.length() if recording else 0
+                    state["total"] = state.get("total", 0) + seg
+                    if length and state["total"]:
+                        # The push ends with the recording. One that stops well short of its
+                        # running time broke off, and carries on from where it got to.
+                        state["pos"] += pace.media
+                        if length > 0 and 0 < state["pos"] < length - 10 and state["resumes"] < 5:
+                            state["resumes"] += 1
+                            log(f"proxy: the recording broke off at {state['pos']:.0f}s of {length:.0f}s; carrying on")
+                            time.sleep(1)
+                            continue
+                        state["finished"] = True
+                        break
                     duds = duds + 1 if seg < 100000 else 0
                     if duds >= 40:            # source dead for a long stretch -> stop
                         log("proxy: source not delivering; ending stream")
@@ -1545,7 +2129,7 @@ def make_handler(target, quality, sl_flags, extra_sl=(), tv="", hold=0.0, hold_r
             # "arrived >= hold ago" cutoff keeps advancing through the reserve already in Q, so the
             # server KEEPS FEEDING the receiver and it never underruns for stalls shorter than hold.
             # No receiver-side seeking needed (that fought mpegts and caused reload storms).
-            _PUSH.update(sent=0, media=0.0, queued=0, since=time.monotonic())
+            _PUSH.update(sent=0, media=0.0, queued=0, since=time.monotonic(), finished=False)
             _told = time.monotonic()
             try:
                 while True:
@@ -1571,9 +2155,10 @@ def make_handler(target, quality, sl_flags, extra_sl=(), tv="", hold=0.0, hold_r
                         log(f"proxy: television took {state['grand'] // 1024}KB in {_el:.0f}s "
                             f"({state['grand'] * 8 / max(1.0, _el) / 1e6:.1f} Mbit/s); source delivered "
                             f"{_PUSH['media']:.0f}s of media; {state['reader_bytes'] // 1024}KB waiting")
-                    elif done.is_set():
-                        break                 # source dead and reserve drained
-                    else:
+                    elif done.is_set() and not out:
+                        _PUSH["finished"] = bool(state.get("finished"))
+                        break                 # source over or dead, and reserve drained
+                    elif not out:
                         time.sleep(0.03)      # nothing aged past the hold window yet
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass                          # the receiver/TV closed the connection
@@ -1671,7 +2256,7 @@ def _mpd_filter_height(text, height):
 
 
 def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fallbacks=None,
-                   dvr_urls=None, dvr_anchor=None, relink=None):
+                   dvr_urls=None, dvr_anchor=None, relink=None, ladder=None):
     """Authenticating reverse-proxy for the receiver. Injects the sniffed headers/token the CDN
     requires and adds Access-Control-Allow-Origin so the https receiver can fetch this http LAN
     endpoint. media_kind 'hls' rewrites every playlist URL to route back through here (so segments and
@@ -1679,7 +2264,11 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
     and forwards byte-range requests so the receiver can seek; 'dash' serves the manifest at /live.mpd
     with its media addresses pointed back here (see _relay_mpd), so segments come through as well.
     relink() resolves the page again and returns the new source URL. The proxy calls it when the
-    source refuses the URL being served, since a signed URL can stop being accepted mid-cast."""
+    source refuses the URL being served, since a signed URL can stop being accepted mid-cast.
+    ladder is the source's renditions (see _hls_ladder). A receiver that asks for /live.m3u8 with
+    all=1 gets a master that lists them, and each one is served at /v/<name>.m3u8. relink() also
+    updates their urls."""
+    rungs = {f["name"]: f for f in (ladder or {}).get("rungs", [])}
     HDRS = dict(hdr_map or {})
     HDRS.setdefault("User-Agent", "Mozilla/5.0")
     # Mimic a browser's in-player fetch. Some CDNs hotlink-protect their segments by requiring the
@@ -1924,7 +2513,7 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
         qs = path.split("?", 1)[1] if "?" in path else ""
         return [urllib.parse.unquote(kv[len(key) + 1:]) for kv in qs.split("&") if kv.startswith(key + "=")]
 
-    dbg = {"m3u8": False, "seg": False, "segn": 0, "refused": False, "err": 0, "dewrap": False, "frange": 0, "paths": set(),
+    dbg = {"m3u8": False, "seg": False, "segn": 0, "refused": False, "err": 0, "dewrap": False, "frange": 0, "paths": set(), "rungs": set(),
            "ahead": False}   # log the first of each event only once
     cur = {"src": source_url}      # the playlist being served; recovery below may move it to a fallback
     _spawned = time.monotonic()
@@ -1932,19 +2521,22 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
     _relink_lock = threading.Lock()
     _relink_at = [0.0]
 
-    def _relink_src(stale):
+    def _relink_src(stale, name=""):
         """The source url to serve once `stale` is refused: newly resolved from the page, or '' when
-        there is none. Requests refused together share one resolve, and a new one runs at most
-        every 20s."""
+        there is none. name is the rendition it belongs to, or '' for the source itself. Requests
+        refused together share one resolve, and a new one runs at most every 20s."""
+        now_at = lambda: rungs[name]["url"] if name else cur["src"]
         with _relink_lock:
-            if cur["src"] != stale:
-                return cur["src"]          # a request refused at the same time already resolved it
+            if now_at() != stale:
+                return now_at()            # a request refused at the same time already resolved it
             if not relink or time.monotonic() - _relink_at[0] < 20:
                 return ""
             _relink_at[0] = time.monotonic()
             src = relink() or ""
-            if src and src != stale:
+            if src:
                 cur["src"] = src
+            src = src and now_at()
+            if src and src != stale:
                 log(f"proxy: source url refused; resolved the page again -> "
                     f"{_redact_url(src).rsplit('/', 1)[-1][:40]}")
                 return src
@@ -2212,6 +2804,33 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
 
     if _REPLAY["rec"] and _REPLAY["stitch"]:
         threading.Thread(target=_tail_keeper, daemon=True).start()
+    # A replayed window names its segments by number, and each rendition builds their urls from one of
+    # its own: the anchor's for the source, and for the others the last segment of their live listing.
+    _gen = {}          # rendition -> media generation that last answered, as a signed offset from its template's
+    _tpls = {}
+
+    def _other_generations(path, url):
+        """(offset, url) of the segment served at path in the media generations around the one url
+        names. A day of broadcast spans several of them, and each refuses the numbers that are not its
+        own. Refusal is all a wrong one returns, so its neighbours can be asked in turn: earlier for the
+        stretch before the anchor, later for the stretch after it. The one that answers is remembered in
+        _gen, since the next segment asked for is usually beside it."""
+        was = _gen.get(path[3:].rpartition("/")[0], 0)
+        base = _lmt_in(url) - was
+        for i in range(1, 7):
+            for d in (-i, i):
+                yield was + d, _lmt_url(url, base + was + d)
+
+    def _seg_template(name):
+        if not name:
+            return _REPLAY["anchor"]["tpl"]
+        if name in rungs and name not in _tpls:
+            text = _fetch(rungs[name]["url"], timeout=8).read().decode("utf-8", "replace")
+            segs = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
+            if segs and _seq_in(segs[-1]):
+                _tpls[name] = urllib.parse.urljoin(rungs[name]["url"], segs[-1])
+        return _tpls.get(name, "")
+
     _dvrs = [f for f in (dvr_urls or []) if isinstance(f, str) and f.startswith(("http://", "https://"))]
     _dvr = {"src": None, "text": None, "at": 0.0}   # resolved recording playlist, briefly cached
     if dvr_anchor:
@@ -2311,31 +2930,87 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                 self.send_header(k, v)
         def do_OPTIONS(self):
             self.send_response(204); self._cors(); self.send_header("Content-Length", "0"); self.end_headers()
+        def _source_url(self, p):
+            """(url, 0) of the source's file behind the path p served here, or ("", status) when it
+            names none."""
+            if p.startswith("/s/"):
+                # A replay's playlist names its segments by number alone, so the url is built
+                # back here from the one the anchor was taken from, under whichever of the
+                # source's generations last answered: a listing spanning a day crosses several,
+                # in both directions from where it was anchored.
+                if not _REPLAY["anchor"]:
+                    return "", 404
+                # /s/<name>/<number> is the segment of one of the source's renditions.
+                _of, _, _num = p[3:].rpartition("/")
+                _tpl = _seg_template(_of)
+                if not _tpl:
+                    return "", 404
+                try:
+                    u = _seq_url(_tpl, int(_num))
+                except ValueError:
+                    return "", 400
+                if _gen.get(_of):
+                    u = _lmt_url(u, _lmt_in(u) + _gen[_of])
+                return u, 0
+            if p.startswith("/d/"):
+                # A DASH segment under one of the manifest's relayed BaseURLs.
+                u = _relayed_url(p, self.path.split("?", 1)[1] if "?" in self.path else "")
+            elif p.startswith("/r/"):
+                # A segment of the window, named by its file under the recording's playlist.
+                if not _REPLAY["rec"] or "/" in p[3:] or ".." in p:
+                    return "", 404
+                u = urllib.parse.urljoin(_REPLAY["rec"], p[3:])
+            else:
+                u = (_qparam(self.path, "u") or [""])[0] if p == "/p" else ""
+            return (u, 0) if u else ("", 400)
+
         def do_HEAD(self):
             # The player sends HEAD to learn a segment's type when the url has no media extension,
-            # as with the /p?u= urls served here. The type comes from the source through a one-byte
-            # request, since not every host answers HEAD.
+            # as with the /p?u= and /s/ urls served here. The type comes from the source through a
+            # request for its first bytes, since not every host answers HEAD, and from those bytes
+            # when the source names no media type.
             if self._foreign():
                 self.send_error(403); return
-            u = (_qparam(self.path, "u") or [""])[0] if self.path.split("?", 1)[0] == "/p" else ""
+            u, _bad = self._source_url(self.path.split("?", 1)[0])
             name = (u or self.path).split("?")[0].lower()
-            ct = ""
+            ct, head = "", b""
             if u and not name.endswith(".m3u8"):
-                try:
-                    status, uh, _it, up = _fetch_ranged(u, "bytes=0-0", timeout=8)
-                    up.close()
-                    if status < 400:
-                        ct = uh.get("Content-Type") or ""
-                except Exception:
-                    pass
+                _p = self.path.split("?", 1)[0]
+                _asked = [u]
+                if _p.startswith("/s/") and _lmt_in(u):
+                    _asked += [alt for _, alt in _other_generations(_p, u)]
+                for _src in _asked:
+                    try:
+                        status, uh, body_it, up = _fetch_ranged(_src, "bytes=0-65535", timeout=8)
+                        try:
+                            if status < 400:
+                                ct = uh.get("Content-Type") or ""
+                                for chunk in body_it:
+                                    head += chunk
+                                    if len(head) >= 65536:
+                                        break
+                        finally:
+                            up.close()
+                    except _UpstreamError as e:
+                        status = e.code
+                    except Exception:
+                        break
+                    if status != 404:
+                        break
             if (not ct) or "text/html" in ct or "octet-stream" in ct or ct.startswith("image/"):
                 ct = ("application/vnd.apple.mpegurl" if name.endswith(".m3u8")
-                      else "video/mp2t" if name.endswith(".ts")
+                      else "video/mp2t" if name.endswith(".ts") or _media_signature(head)[0] == "ts"
                       else "audio/aac" if name.endswith(".aac") else "video/mp4")
             self.send_response(200); self.send_header("Content-Type", ct)
             self._cors([("Connection", "close")]); self.end_headers()
-        def _serve_m3u8(self, text, base):
-            body = _rewrite(text, base).encode()
+        def _serve_m3u8(self, text, base, own=False):
+            """Answer with a playlist, its urls pointed back here. In one written here (own) the
+            variants already are, and only its audio renditions are pointed."""
+            if own:
+                body = re.sub(r'URI="([^"]+)"', lambda m: 'URI="/p?u=' + urllib.parse.quote(m.group(1), safe="")
+                              + '"', text).encode()
+            else:
+                body = _rewrite(text, base).encode()
             self.send_response(200); self.send_header("Content-Type", "application/vnd.apple.mpegurl")
             self._cors([("Content-Length", str(len(body))), ("Connection", "close")]); self.end_headers()
             self.wfile.write(body)
@@ -2504,7 +3179,18 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                     self.end_headers()
                     self.wfile.write(_body)
                     return
-                if p == "/live.m3u8" and _REPLAY["anchor"]:
+                if p == "/live.m3u8" and rungs and re.search(r"[?&]all=1\b", self.path):
+                    # The receiver stays on the rendition it is told to play, so it gets them all.
+                    if not dbg["m3u8"]:
+                        dbg["m3u8"] = True
+                        log(f"proxy: receiver fetched /live.m3u8 [{len(rungs)} renditions] "
+                            f"(client {self.client_address[0]})")
+                    self._serve_m3u8(_ladder_master(ladder), cur["src"], own=True)
+                    return
+                rung = (re.match(r"/v/([\w-]+)\.m3u8$", p) or [None, ""])[1]
+                if p.startswith("/v/") and rung not in rungs:
+                    self.send_error(404); return
+                if (p == "/live.m3u8" or rung) and _REPLAY["anchor"]:
                     if not dbg["m3u8"]:
                         dbg["m3u8"] = True
                         log(f"proxy: receiver fetched /live.m3u8 [replay from {_REPLAY['anchor']['seq']}] "
@@ -2527,17 +3213,19 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                             _REPLAY["text"] = _dvr_playlist(_REPLAY["anchor"], _REPLAY["live"],
                                                             _REPLAY["window"])
                             _REPLAY["at"] = time.monotonic()
-                    _body = (_REPLAY["text"] or "").encode("utf-8")
+                    # Every rendition has the same listing, with its own name on each segment.
+                    _body = (_REPLAY["text"] or "").replace("\n/s/", f"\n/s/{rung}/" if rung else "\n/s/")
+                    _body = (_rung_listing(_body) if rung else _body).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/vnd.apple.mpegurl")
                     self._cors([("Content-Length", str(len(_body))), ("Connection", "close")])
                     self.end_headers()
                     self.wfile.write(_body)
                     return
-                if p == "/live.m3u8":
+                if p == "/live.m3u8" or rung:
                     # Forward only the receiver's blocking-reload params, dropping the source's stale ones
                     # (see _ll_fetch_url). The rewrite base stays the playlist being served.
-                    _src = cur["src"]
+                    _src = rungs[rung]["url"] if rung else cur["src"]
                     try:
                         r = _fetch(_ll_fetch_url(_src, self.path))
                     except _UpstreamError as e:
@@ -2550,7 +3238,8 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                         log(f"proxy: source playlist {e.code} {time.monotonic() - _spawned:.0f}s after "
                             f"spawn; " + ("resolving the page again" if relink else "retrying once"))
                         r = None
-                        _fresh = _relink_src(_src) if relink else ""
+                        _fresh = _relink_src(_src, rung) if relink else ""
+                        _src = _fresh or _src
                         if _fresh:
                             try:
                                 r = _fetch(_ll_fetch_url(_fresh, self.path))
@@ -2559,27 +3248,34 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                         if r is None:
                             time.sleep(1.0)
                             try:
-                                r = _fetch(_ll_fetch_url(cur["src"], self.path))
+                                r = _fetch(_ll_fetch_url(_src, self.path))
                             except _UpstreamError as e2:
                                 log(f"proxy: retry -> {e2.code}")
                                 for fb in _fallbacks:
-                                    if fb == cur["src"]:
+                                    if fb == _src:
                                         continue
                                     try:
                                         r = _fetch(fb)
                                     except _UpstreamError as e3:
                                         log(f"proxy: fallback {_redact_url(fb).rsplit('/', 1)[-1][:40]} -> {e3.code}")
                                         continue
-                                    cur["src"] = fb
+                                    _src = fb
+                                    if rung:
+                                        rungs[rung]["url"] = fb
+                                    else:
+                                        cur["src"] = fb
                                     log("proxy: source url stayed dead; casting the stream the page is playing instead")
                                     break
                         if r is None:
                             raise e
-                    text = _one_variant_master(r.read().decode("utf-8", "replace"), cur["src"], quality)
+                    text = _one_variant_master(r.read().decode("utf-8", "replace"), _src, quality)
                     if not dbg["m3u8"]:
                         dbg["m3u8"] = True
                         log(f"proxy: receiver fetched /live.m3u8 [{_proxy_playlist_note(text)}] (client {self.client_address[0]})")
-                    self._serve_m3u8(text, cur["src"])
+                    if rung and rung not in dbg["rungs"]:
+                        dbg["rungs"].add(rung)
+                        log(f"proxy: receiver fetched rendition {rung} [{_proxy_playlist_note(text)}]")
+                    self._serve_m3u8(_rung_listing(text) if rung else text, _src)
                     return
                 if p.startswith("/t/"):
                     # A segment of the window's live tail, by its sequence in the listing. Served
@@ -2603,29 +3299,9 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                     if not dbg["seg"]:
                         dbg["seg"] = True
                         log("proxy: receiver fetched first segment/sub-playlist")
-                    if p.startswith("/s/"):
-                        # A replay's playlist names its segments by number alone, so the url is built
-                        # back here from the one the anchor was taken from, under whichever of the
-                        # source's generations last answered: a listing spanning a day crosses several,
-                        # in both directions from where it was anchored.
-                        if not _REPLAY["anchor"]:
-                            self.send_error(404); return
-                        try:
-                            u = _seq_url(_REPLAY["anchor"]["tpl"], int(p[3:]))
-                        except ValueError:
-                            self.send_error(400); return
-                        if _REPLAY["gd"]:
-                            u = _lmt_url(u, _lmt_in(u) + _REPLAY["gd"])
-                    elif p.startswith("/d/"):
-                        # A DASH segment under one of the manifest's relayed BaseURLs.
-                        u = _relayed_url(p, self.path.split("?", 1)[1] if "?" in self.path else "")
-                    elif p.startswith("/r/"):
-                        # A segment of the window, named by its file under the recording's playlist.
-                        if not _REPLAY["rec"] or "/" in p[3:] or ".." in p:
-                            self.send_error(404); return
-                        u = urllib.parse.urljoin(_REPLAY["rec"], p[3:])
-                    else:
-                        u = (_qparam(self.path, "u") or [""])[0]
+                    u, _bad = self._source_url(p)
+                    if _bad:
+                        self.send_error(_bad); return
                     if not u:
                         self.send_error(400); return
                     res_tail = _redact_url(u).rsplit("/", 1)[-1] or p
@@ -2681,18 +3357,11 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                         # and the next one refuses the numbers that are not its own. Refusal is the
                         # only thing a wrong generation returns, so the next one up is safe to ask.
                         r = None
-                        if e.code == 404 and _REPLAY["anchor"] and _lmt_in(u):
-                            # A day of broadcast spans several of the source's generations, and each
-                            # refuses the numbers that are not its own. Refusal is all a wrong one
-                            # returns, so its neighbours can be asked in turn: earlier for the stretch
-                            # before the anchor, later for the stretch after it. The one that answers
-                            # is remembered, since the next segment asked for is usually beside it.
-                            _base = _lmt_in(u) - _REPLAY["gd"]
-                            for _d in (d for i in range(1, 7) for d in (-i, i)):
-                                _try = _REPLAY["gd"] + _d
+                        if e.code == 404 and p.startswith("/s/") and _lmt_in(u):
+                            for _try, _alt in _other_generations(p, u):
                                 try:
-                                    r = _fetch(_lmt_url(u, _base + _try))
-                                    _REPLAY["gd"] = _try
+                                    r = _fetch(_alt)
+                                    _gen[p[3:].rpartition("/")[0]] = _try
                                     break
                                 except _UpstreamError:
                                     continue
@@ -2771,15 +3440,11 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                 if dbg["err"] < 4:               # the CDN rejected a segment/playlist -> the receiver can't play it
                     dbg["err"] += 1
                     log(f"proxy: upstream {e.code} for {res_tail}")
-                if p in ("/live.m3u8", "/live.mpd") and e.code in (403, 404, 410):
+                if (p in ("/live.m3u8", "/live.mpd") or (p.startswith("/v/") and p[3:-5] in dbg["rungs"])) and e.code in (403, 404, 410):
                     # the MAIN source is gone (a signed url that expired) - flag it so the control server's
                     # /status can tell the popup the stream expired and to reload the page. A per-segment
                     # error (the /p path) isn't fatal, so only flag the manifest paths.
-                    try:
-                        with open(PROXY_ERR_FILE, "w", encoding="utf-8") as _ef:
-                            json.dump({"code": e.code, "ts": time.time()}, _ef)
-                    except Exception:
-                        pass
+                    _report_cast_error(e.code, "expired")
                 try: self.send_error(e.code)     # propagate the CDN's 404/etc so the player retries correctly
                 except Exception: pass
             except (BrokenPipeError, ConnectionResetError, OSError):
@@ -2796,6 +3461,23 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    BIND_WAIT = 10   # seconds
+
+    def server_bind(self):
+        # A re-cast starts while the process it replaces is still closing its session with the TV,
+        # and that one holds the port until it exits.
+        deadline = time.monotonic() + self.BIND_WAIT
+        waited = False
+        while True:
+            try:
+                return super().server_bind()
+            except OSError as e:
+                if e.errno != errno_mod.EADDRINUSE or time.monotonic() >= deadline:
+                    raise
+            if not waited:
+                waited = True
+                log(f"port {self.server_address[1]} is still in use; waiting for it")
+            time.sleep(0.1)
 
     def handle_error(self, request, client_address):
         # TVs/Chromecasts reset connections constantly (closing keep-alives, seeking); those are
@@ -3200,6 +3882,7 @@ def _refresh_ytdlp_loop():
 UPDATE_PUBKEY = "a18d82c98a4aebea3948a5bba222a43869998a168f27b626647a11d71c440029"
 UPDATE_DOMAIN = b"slc-update-v1\n"       # prefixed to the signed content, so the key signs nothing else
 SETTINGS_FILE = os.path.join(TOKEN_DIR, "settings.json")
+_settings_lock = threading.Lock()        # held from reading the settings to writing them back
 UPDATE_DIR = os.path.join(TOKEN_DIR, "update")
 UPDATE_MARK = os.path.join(UPDATE_DIR, "pending.json")   # written before an install, read by the next start
 UPDATE_LAST = os.path.join(UPDATE_DIR, "last.json")      # the last update that took, for the popup's notice
@@ -3505,6 +4188,11 @@ def _lower_quality(snap):
         curh = int(m.group(1)) if m else (hs[0] if hs else 0)
         lower = [h for h in hs if h < curh]
         return (f"{lower[0]}p", lad[str(lower[0])], f"{curh}p") if lower else ("", "", f"{curh}p")
+    rungs = ((snap.get("opts") or {}).get("src_ladder") or {}).get("rungs") or []    # highest first
+    if rungs:
+        at = next((i for i, f in enumerate(rungs) if f["name"] == cur), 0)
+        low = rungs[at + 1] if at + 1 < len(rungs) else None
+        return (low["name"], low["url"], rungs[at]["name"]) if low else ("", "", rungs[at]["name"])
     if snap.get("media"):
         return "", "", cur          # one fixed rendition, nothing below it to pick
     quals = [str(x) for x in (stream_meta(snap["url"]).get("qualities") or [])]   # highest first
@@ -3557,7 +4245,7 @@ def serve_control(port):
     def build_cast_args(u, d, qy, media, kind="dlna", cast=None, title="",
                         src_kind="", src_vod=False, src_ll=False, fallbacks=None, dvr=None,
                         dvr_start=-1.0, start_at=-1.0, dvr_back=0.0, dvr_window=0.0,
-                        meta=False, thumb="", others=False, awake=True, hold=False):
+                        meta=False, thumb="", others=False, awake=True, hold=False, src_ladder=None):
         """(url, device, quality, media, kind) -> proxy CLI argv. kind 'cast' targets a Chromecast
         (HLS + pychromecast); 'dlna' targets a UPnP renderer (MPEG-TS + SOAP). Replay headers are
         NOT here. They ride in the env (see launch). --managed = control server owns kill+pidfile."""
@@ -3590,6 +4278,8 @@ def serve_control(port):
                 extra += ["--src-vod"]
             if src_ll:
                 extra += ["--src-ll"]
+            if src_ladder and kind == "cast":
+                extra += ["--src-ladder", json.dumps(src_ladder)]
         if title:
             extra += ["--title", title]      # shown on the renderer instead of the raw URL
         if meta:
@@ -3613,7 +4303,24 @@ def serve_control(port):
                 extra += ["--cast-model", cast["model"]]
         if kind == "dlna" and cast and cast.get("control_url"):
             extra += ["--dlna-control", cast["control_url"]]
+            for key in ("render_url", "render_desc"):
+                if cast.get(key):
+                    extra += ["--dlna-" + key.replace("_url", "").replace("_", "-"), cast[key]]
         return extra
+
+    def stop_args(device, kind, cast):
+        """The argv that stops playback on a device."""
+        argv = ["--stop"]
+        if device:
+            argv += ["--tv", device]
+        if kind == "cast":
+            argv += ["--cast"]
+            for key in ("port", "uuid", "name", "model"):
+                if cast.get(key):
+                    argv += [f"--cast-{key}", str(cast[key])]
+        if kind == "dlna" and cast.get("control_url"):
+            argv += ["--dlna-control", cast["control_url"]]
+        return argv
 
     def launch(extra, headers=None):
         # frozen build: re-invoke the exe itself (no separate python + script); script build:
@@ -3639,9 +4346,11 @@ def serve_control(port):
             kw["creationflags"] = 0x00000008 | NO_WINDOW   # DETACHED_PROCESS | CREATE_NO_WINDOW
         else:
             kw["start_new_session"] = True                 # detach on macOS/Linux
-        proc = subprocess.Popen(cmd, **kw)
-        if out is not subprocess.DEVNULL:
-            out.close()                  # child keeps its own dup; we don't need ours
+        try:
+            proc = subprocess.Popen(cmd, **kw)
+        finally:
+            if out is not subprocess.DEVNULL:
+                out.close()              # child keeps its own dup; we don't need ours
         return proc
 
     def _spawn_proxy(extra, headers):
@@ -3654,14 +4363,71 @@ def serve_control(port):
 
     def relaunch_current(u, d, qy, media, headers, kind="dlna", cast=None, title="", opts=None, hold=False):
         """Re-cast the given stream at quality qy (snapshot args, not live state reads). opts is the
-        rest of what the cast was first asked with, so the re-cast shows and allows the same."""
+        rest of what the cast was first asked with, so the re-cast shows and allows the same. On a
+        cast device the receiver stays open in between, and is closed if the re-cast does not start."""
         o = opts or {}
-        return _spawn_proxy(build_cast_args(u, d, qy, media, kind, cast, title,
+        old = _read_pidfile()
+        carry = kind == "cast" and old is not None and proxy_alive()
+        if carry:
+            try:
+                with open(PROXY_KEEP_FILE, "w", encoding="utf-8") as f:
+                    f.write(str(old))
+            except OSError:
+                carry = False
+        pid = _spawn_proxy((["--carry-on"] if carry else []) + build_cast_args(u, d, qy, media, kind, cast, title,
                                             src_kind=o.get("src_kind", ""), src_vod=bool(o.get("src_vod")),
                                             src_ll=bool(o.get("src_ll")), fallbacks=o.get("fallbacks"),
                                             dvr=dvr_state["urls"], meta=bool(o.get("meta")),
                                             thumb=o.get("thumb", "") or "", others=bool(o.get("others")),
-                                            awake=o.get("awake", True) is not False, hold=hold), headers)
+                                            awake=o.get("awake", True) is not False, hold=hold,
+                                            start_at=o.get("start_at", -1.0),
+                                            src_ladder=o.get("src_ladder")), headers)
+        if carry:
+            threading.Thread(target=_close_unless_casting, args=(pid, stop_args(d, kind, cast or {})), daemon=True).start()
+        return pid
+
+    def _close_unless_casting(pid, argv):
+        """Close the receiver a re-cast was to carry on with when its process ends within a minute
+        and no other cast has taken its place."""
+        end = time.monotonic() + 60
+        while time.monotonic() < end:
+            time.sleep(1)
+            if _read_pidfile() not in (None, pid):
+                return
+            if not _pid_is_proxy(pid):
+                if state.get("url") and not proxy_alive():
+                    launch(argv)
+                return
+
+    ask_lock = threading.Lock()
+
+    def ask_proxy(value="", hold=False, wait=6.0):
+        """Ask the running cast to change to a quality without reloading, or, with no value, only
+        where it is. Returns (changed, position in seconds or -1). Call it without _state_lock: the
+        answer takes up to a few seconds."""
+        if state.get("kind") != "cast" or not proxy_alive():
+            return False, -1.0
+        with ask_lock:
+            n = secrets.token_hex(4)
+            _safe_unlink(PROXY_ANS_FILE)
+            if not _write_ipc(PROXY_CTL_FILE, {"go": "quality", "value": value, "hold": hold, "n": n}):
+                return False, -1.0
+            end = time.monotonic() + wait
+            while time.monotonic() < end:
+                time.sleep(0.1)
+                try:
+                    with open(PROXY_ANS_FILE, encoding="utf-8") as f:
+                        ans = json.load(f)
+                except (OSError, ValueError):
+                    continue
+                if ans.get("n") == n:
+                    return bool(ans.get("ok")), float(ans.get("t", -1))
+            return False, -1.0
+
+    def keep_position(t):
+        """Have the next re-cast open at t seconds; with t < 0 it opens where the last one did."""
+        if t >= 0:
+            state["opts"] = {**(state.get("opts") or {}), "start_at": t}
 
     def relaunch_locked(**changes):
         """Apply state changes and re-cast the current stream (the caller holds _state_lock).
@@ -3752,8 +4518,11 @@ def serve_control(port):
                 "/quality": self._quality,
                 "/stop": self._stop,
                 "/rewind": self._rewind,
+                "/control": self._control,
+                "/sound": self._sound,
                 "/status": self._status,
                 "/ping": self._ping,
+                "/log": self._log,
             }.get(u.path)
             if handler:
                 handler(q)
@@ -3793,6 +4562,11 @@ def serve_control(port):
                 self._json({"ok": False, "error": "not found"}, 404)
 
         def _cast(self, q):
+            if _python_gone():
+                self._json({"ok": False, "reason": "restarting",
+                            "error": "the helper's Python was updated; the helper is restarting"}, 503)
+                _restart_for_python()
+                return
             url = (q.get("url", [""])[0]).strip()
             device = (q.get("device", [""])[0]).strip()   # chosen TV host/IP
             name = (q.get("name", [""])[0]).strip()        # friendly name (for status)
@@ -3805,6 +4579,7 @@ def serve_control(port):
             media_probed = False
             medias = []                                    # sniffed sibling playlists (fallbacks for the proxy)
             src_kind, src_vod, src_ll = "", False, False   # the classifier's verdict -> the proxy skips re-probing
+            src_ladder = None                              # and the renditions of the master it read
             if media and not (media.startswith("http://") or media.startswith("https://")):
                 media = ""    # ignore a bogus media URL -> fall back to resolving the page
             # A player living on a browser-internal page (an extension-hosted viewer) has no fetchable
@@ -3895,9 +4670,13 @@ def serve_control(port):
                     src_kind = "hls"
                     src_vod = not model["live"]
                     src_ll = model["low_latency"]
+                    src_ladder = model["ladder"]
+            # replace=1: the viewer asked for this in place of what is casting (another video, or the
+            # same one at another quality), so a running cast is stopped instead of reported back
+            replace = (q.get("replace", [""])[0]) == "1"
             # ignore an in-flight proxy during a Stop window: it's being torn down, so a re-cast
             # should start a fresh one rather than be told it's "already" casting (empty target).
-            if proxy_alive() and time.time() >= stopping["until"]:
+            if not replace and proxy_alive() and time.time() >= stopping["until"]:
                 with _state_lock:
                     snap = {k: state[k] for k in _CAST_SNAP_FIELDS}
                 self._json({"ok": True, "already": True, **snap})
@@ -3939,7 +4718,9 @@ def serve_control(port):
             elif kind == "dlna":
                 # the control url discovery read off the renderer's own description. Sets serve that
                 # description at different paths, so the proxy gets the url passed in directly
-                cinfo = {"control_url": (dev or {}).get("control_url", ""), "name": (dev or {}).get("name", name)}
+                cinfo = {"control_url": (dev or {}).get("control_url", ""),
+                         "render_url": (dev or {}).get("render_url", ""),
+                         "render_desc": (dev or {}).get("render_desc", ""), "name": (dev or {}).get("name", name)}
             # Sniffed sibling playlists ride along as fallbacks: a host that mints per-request
             # signatures can kill the chosen url between the classify fetch and the proxy's own,
             # while the stream the page itself is playing provably serves.
@@ -3991,25 +4772,35 @@ def serve_control(port):
                        if isinstance(v, str) and v.startswith(("http://", "https://"))}
             if _dvr_back > 0 or _dvr_win > 0:
                 log(f"control: page sits {int(_dvr_back)}s behind its edge, window {_dvr_win / 3600:.1f}h")
+            # The same page cast again in place of itself (another quality) goes on from where it was.
+            if replace and _start_at < 0 and url == state.get("url"):
+                _start_at = ask_proxy()[1]
             extra = build_cast_args(url, device, quality, media, kind, cinfo, title,
                                     src_kind, src_vod, src_ll, fallbacks=_fb,
                                     dvr=dvr_state["urls"], dvr_start=_dvr_start,
                                     start_at=_start_at, dvr_back=_dvr_back, dvr_window=_dvr_win,
-                                    meta=_meta, thumb=_thumb, others=_others, awake=_awake, hold=_hold)
-            _opts = {"src_kind": src_kind, "src_vod": src_vod, "src_ll": src_ll, "fallbacks": _fb,
+                                    meta=_meta, thumb=_thumb, others=_others, awake=_awake, hold=_hold,
+                                    src_ladder=src_ladder)
+            _own_time = not (dvr_state["urls"] or _dvr_back or _dvr_win)   # a start counted on the video's own timeline
+            _opts = {"start_at": _start_at if _own_time else -1.0, "src_kind": src_kind, "src_vod": src_vod, "src_ll": src_ll, "src_ladder": src_ladder, "fallbacks": _fb,
                      "meta": _meta, "thumb": _thumb, "others": _others, "awake": _awake}
-            already, this_epoch = None, 0
+            already, this_epoch, spawn_err = None, 0, None
             with _state_lock:
-                if proxy_alive() and time.time() >= stopping["until"]:   # re-check atomically
+                if not replace and proxy_alive() and time.time() >= stopping["until"]:   # re-check atomically
                     already = {k: state[k] for k in _CAST_SNAP_FIELDS}
                 else:
                     stopping["until"] = 0  # a fresh cast cancels any pending stop-suppression
                     _safe_unlink(PROXY_ERR_FILE)         # clear a stale expired-source flag from a prior cast
                     _safe_unlink(PROXY_NOLIVE_FILE)      # and a stale "no live edge" marker
+                    _safe_unlink(PROXY_NOW_FILE)
                     _safe_unlink(PROXY_SEEK_FILE)        # and a stale "this one can be moved through"
                     _safe_unlink(PROXY_LINK_FILE)        # and a stale word on the TV's link
                     _safe_unlink(PROXY_PLAINRX_FILE)     # and a stale "playing on the default receiver"
-                    _spawn_proxy(extra, headers)        # kill old (if any) + launch + record pid
+                    try:
+                        _spawn_proxy(extra, headers)    # kill old (if any) + launch + record pid
+                    except OSError as e:
+                        spawn_err = e
+                if spawn_err is None and already is None:
                     epoch["n"] += 1
                     this_epoch = epoch["n"]
                     grace["until"] = time.time() + 10   # cover the child's startup window
@@ -4017,6 +4808,10 @@ def serve_control(port):
                                  media=media, headers=headers, epoch=this_epoch, kind=kind, cast=cinfo,
                                  auto={}, hold=_hold, ladder=_ladder, opts=_opts)
                     save_cast_state(state, grace["until"])
+            if spawn_err is not None:
+                log(f"control: could not start the cast process: {spawn_err}")
+                self._json({"ok": False, "error": f"could not start the cast process: {spawn_err}"}, 500)
+                return
             if already is not None:
                 self._json({"ok": True, "already": True, **already})
                 return
@@ -4188,17 +4983,67 @@ def serve_control(port):
             log(f"control: rewind -> {req}")
             self._json({"ok": True, **req})
 
+        def _control(self, q):
+            """A command from the popup's player controls, left for the running cast to carry out."""
+            do = q.get("do", [""])[0]
+            try:
+                v = float(q.get("v", ["0"])[0])
+            except ValueError:
+                v = -1.0
+            if do not in _PLAYER_CMDS or not 0 <= v < 1e7:      # nan fails this too
+                self._json({"ok": False, "error": "bad command"}, 400)
+                return
+            with _state_lock:
+                active = bool(proxy_alive() and state.get("url"))
+            self._json({"ok": active and _write_ipc(f"{PROXY_DO_FILE}-{_PLAYER_CMDS[do]}.json",
+                                                    {"do": do, "v": v, "at": time.time()})})
+
+        def _sound(self, q):
+            """Choose the equipment whose volume the popup moves while casting to the current TV, by its
+            id; an empty id goes back to the TV's own. The choice is kept for that TV."""
+            ident = q.get("id", [""])[0]
+            with _state_lock:
+                tv = state.get("device") or ""
+            with _dev_lock:
+                dev = next((d for d in _dev_cache if d["id"] == ident and d.get("render_url")), None)
+            if not tv or (ident and not dev and _sound_choice(tv).get("id") != ident):
+                self._json({"ok": False, "error": "unknown device"}, 400)
+                return
+            if dev or not ident:
+                with _settings_lock:
+                    st = _read_json(SETTINGS_FILE)
+                    kept = st["sound"] if isinstance(st.get("sound"), dict) else {}
+                    kept.pop(tv, None)
+                    if dev:
+                        kept[tv] = {k: dev.get(k, "") for k in ("id", "name", "host", "render_url", "render_desc")}
+                    st["sound"] = kept
+                    _write_json(SETTINGS_FILE, st)
+                log(f"control: the popup's volume moves {dev['name'] if dev else 'the TV'}")
+            self._json({"ok": True})
+
         def _quality(self, q):
             # A quality the viewer picks holds for the cast: no step down is taken from it, and a
             # step already taken is no longer reported.
+            # only=1 asks for the change just where it needs no new cast, and inplace in the answer
+            # says whether it was made: the popup recasts a page's own source itself.
             val = _safe_quality(q.get("value", [""])[0])
+            only = (q.get("only", [""])[0]) == "1"
             _safe_unlink(PROXY_LINK_FILE)
             with _state_lock:
-                if state["url"] and val == state["quality"]:
-                    state.update(hold=True, auto={})
+                same = bool(state["url"]) and val == state["quality"]
+                ep = state.get("epoch")
+            changed, at = (False, -1.0) if same else ask_proxy(val, hold=True)
+            with _state_lock:
+                if same or (changed and state.get("epoch") == ep):
+                    state.update(quality=val, hold=True, auto={})
                     save_cast_state(state, grace["until"])
-                    resp = {"ok": True, "quality": val, "casting": True, "unchanged": True}  # no-op
+                    resp = {"ok": True, "quality": val, "casting": True, "unchanged" if same else "inplace": True}
+                elif only:
+                    resp = {"ok": True, "casting": bool(state["url"]), "inplace": False}
+                elif state.get("epoch") != ep:       # another cast took its place meanwhile
+                    resp = {"ok": True, "casting": bool(state["url"])}
                 else:
+                    keep_position(at)
                     resp = relaunch_locked(quality=val, hold=True, auto={})
                 resp["quality"] = val
             self._json(resp)
@@ -4219,21 +5064,7 @@ def serve_control(port):
                 # DLNA, quit-app for cast), then kill the proxy. --kill-pid so a slow stop can't
                 # later kill a DIFFERENT proxy that a quick re-cast started.
                 stopping["until"] = time.time() + 6
-                argv = ["--stop"]
-                if dev:
-                    argv += ["--tv", dev]
-                if kind == "cast":
-                    argv += ["--cast"]
-                    if cinfo.get("port"):
-                        argv += ["--cast-port", str(cinfo["port"])]
-                    if cinfo.get("uuid"):
-                        argv += ["--cast-uuid", cinfo["uuid"]]
-                    if cinfo.get("name"):
-                        argv += ["--cast-name", cinfo["name"]]
-                    if cinfo.get("model"):
-                        argv += ["--cast-model", cinfo["model"]]
-                if kind == "dlna" and cinfo.get("control_url"):
-                    argv += ["--dlna-control", cinfo["control_url"]]
+                argv = stop_args(dev, kind, cinfo)
                 if pid is not None:
                     argv += ["--kill-pid", str(pid)]
                 launch(argv)
@@ -4266,12 +5097,13 @@ def serve_control(port):
                     snap = {k: state[k] for k in _CAST_SNAP_FIELDS}
             # a fatal proxy error (the source url expired: 410/403) written by the running proxy: surface it
             # so the popup can tell the user the stream expired and to reload the page.
-            perror = None
+            perror, preason = None, ""
             try:
                 with open(PROXY_ERR_FILE, encoding="utf-8") as _ef:
                     _pe = json.load(_ef)
                 if time.time() - _pe.get("ts", 0) < 90:
                     perror = _pe.get("code", 410)
+                    preason = _pe.get("reason") or ""
             except Exception:
                 pass
             _nolive = os.path.exists(PROXY_NOLIVE_FILE)
@@ -4282,12 +5114,17 @@ def serve_control(port):
                     _seekable = (_sf.read(16) or "vod").strip()
             except OSError:
                 _seekable = ""
+            _player = _playing_now() if alive else None
+            if _player and "sound" in _player:
+                _player["sounds"] = sound_devices(snap.get("device") or "")
             _dvr_on = bool(alive and dvr_state["urls"])
             if _dvr_on and not dvr_state.get("told"):
                 dvr_state["told"] = True
                 log("control: offering rewind to the popup (recording resolved)")
             self._json({"ok": True, "casting": alive, **snap,
                         **({"perror": perror} if perror else {}),
+                        **({"preason": preason} if preason else {}),
+                        **({"player": _player} if _player else {}),
                         **({"dvr": True} if _dvr_on else {}),
                         **({"nolive": True} if (alive and _nolive) else {}),
                         **({"plainrx": True} if (alive and _plainrx) else {}),
@@ -4337,12 +5174,16 @@ def serve_control(port):
             threading.Thread(target=lambda: (time.sleep(0.3), _install_update(ver, entry, asked=True)),
                              daemon=True).start()
 
+        def _log(self, q):
+            self._json({"ok": True, "log": _shareable_log(TOKEN)})
+
         def _settings(self, q):
             v = (q.get("auto_update", [""])[0]).strip()
             if v in ("0", "1"):
-                st = _read_json(SETTINGS_FILE)
-                st["auto_update"] = v == "1"
-                _write_json(SETTINGS_FILE, st)
+                with _settings_lock:
+                    st = _read_json(SETTINGS_FILE)
+                    st["auto_update"] = v == "1"
+                    _write_json(SETTINGS_FILE, st)
                 log(f"settings: automatic helper updates {'on' if v == '1' else 'off'}")
             self._json({"ok": True, "auto_update": _auto_update_setting()})
 
@@ -4377,6 +5218,12 @@ def serve_control(port):
                 _refresh_devices()
             except Exception:
                 pass
+            if _python_gone():
+                with _state_lock:
+                    casting = bool(state.get("url"))
+                if not casting and not proxy_alive():
+                    _restart_for_python(0)
+                    return
             time.sleep(25)
     threading.Thread(target=_dev_loop, daemon=True).start()
 
@@ -4405,8 +5252,9 @@ def serve_control(port):
                 with _state_lock:
                     if not state["url"] or state.get("hold") or state.get("kind") != "cast":
                         continue
-                    snap = {k: state.get(k) for k in ("url", "quality", "media", "ladder", "epoch")}
+                    snap = {k: state.get(k) for k in ("url", "quality", "media", "ladder", "opts", "epoch")}
                 to, to_media, now = _lower_quality(snap)     # may resolve the page: outside the lock
+                changed, at = ask_proxy(to) if to else (False, -1.0)
                 with _state_lock:
                     if state.get("epoch") != snap["epoch"] or state.get("hold"):
                         continue
@@ -4417,7 +5265,12 @@ def serve_control(port):
                         changes = {"quality": to, "auto": note}
                         if to_media:
                             changes["media"] = to_media
-                        relaunch_locked(**changes)
+                        if changed:
+                            state.update(changes)
+                            save_cast_state(state, grace["until"])
+                        else:
+                            keep_position(at)
+                            relaunch_locked(**changes)
                     else:
                         log(f"control: the TV takes {info.get('mbps')} Mb/s and {now} needs {info.get('need')}; "
                             f"nothing below it to step down to")
@@ -4441,11 +5294,8 @@ def run_stop(args):
     # a second quit on an already-idle device would spuriously relaunch its splash. Only act
     # if our proxy is still the live one (a quick re-cast may have replaced it).
     if (not args.cast) and ((not managed) or (target and _pid_is_proxy(target))):
-        try:
-            soap(_dlna_control_for(args.tv, getattr(args, "dlna_control", "")), "Stop", "<InstanceID>0</InstanceID>")
-        except Exception:
-            pass   # TV unreachable/off -> still tear the proxy down below
-        time.sleep(0.4)
+        if not _release_renderer(target if managed else _read_pidfile()):
+            _stop_renderer(_dlna_control_for(args.tv, getattr(args, "dlna_control", "")))
     if managed:
         # kill EXACTLY the proxy the control server named (its guarded atexit quits the cast),
         # and touch the pidfile only if it still refers to it. STATEFILE was already cleared
@@ -4477,34 +5327,49 @@ def run_stop(args):
     return
 
 
-def _resolve_hls_url(page_url, quality, hdr_map):
-    """Resolve a page URL to the source's own HLS playlist URL with streamlink, so the native Shaka
-    player (which needs HLS, not a TS pipe) can play sites that aren't a fetchable .m3u8 (Twitch, Kick,
-    YouTube, etc.). Twitch resolves to its low-latency HLS. Returns '' if streamlink can't resolve the
-    stream. Only asks for the URL (--stream-url); it does not stream or transcode."""
-    opts = ["--stream-url"]
+def _resolve_hls(page_url, quality, hdr_map):
+    """Resolve a page URL to the source's own HLS with streamlink, so the native Shaka player (which
+    needs HLS, not a TS pipe) can play sites that aren't a fetchable .m3u8 (Twitch, Kick, YouTube,
+    etc.). Twitch resolves to its low-latency HLS. Returns (playlist URL at the quality asked for,
+    master playlist URL). The first is '' if streamlink can't resolve the stream, the second when the
+    source has no master. Only asks for the URLs (--json); it does not stream or transcode."""
+    opts = ["--json"]
     if "twitch.tv" in page_url:
         opts += ["--twitch-low-latency"]          # Twitch's native LL-HLS = the low latency we want
     cfg = _write_header_config([f"{k}={v}" for k, v in (hdr_map or {}).items()])
     if cfg:
         opts += ["--config", cfg]
     try:
-        out = subprocess.run(_streamlink_cmd(*opts, "--", page_url, quality or "best"),
+        out = subprocess.run(_streamlink_cmd(*opts, "--", page_url),
                              capture_output=True, text=True, timeout=25, creationflags=NO_WINDOW)
-        url = ""
-        for ln in (out.stdout or "").splitlines():   # --stream-url prints the resolved URL on stdout
-            ln = ln.strip()
-            if ln.startswith("http"):
-                url = ln
-        if not url:
-            log(f"cast: streamlink could not resolve a stream ({(out.stderr or '').strip()[-120:]})")
-        return url
+        found = json.loads(out.stdout or "{}")
+        streams = found.get("streams") or {}
+        pick = streams.get(quality or "best")
+        if not pick and streams:
+            # the site names its qualities one way and the popup another (480p, 480p30)
+            want = re.match(r"\d+p", quality or "")
+            pick = next((v for k, v in streams.items() if want and re.match(r"\d+p", k)
+                         and re.match(r"\d+p", k).group(0) == want.group(0)), None) or streams.get("best")
+        url = str((pick or {}).get("url") or "")
+        if not url.startswith("http"):
+            why = str(found.get("error") or (out.stderr or "").strip())
+            log(f"cast: streamlink could not resolve a stream ({why[-120:]})")
+            return "", ""
+        return url, str(pick.get("master") or "")
     except Exception as e:
         log(f"cast: streamlink resolve error: {type(e).__name__}: {str(e)[:80]}")
-        return ""
+        return "", ""
     finally:
         if cfg:
             _safe_unlink(cfg)
+
+
+def _master_ladder(master, hdr_map):
+    """The ladder (see _hls_ladder) of the master playlist at this url, or None."""
+    if not master.startswith("http"):
+        return None
+    text = _fetch_playlist(master, hdr_map, timeout=6) or _cf_get(master, hdr_map, timeout=6)[1]
+    return _hls_ladder(text, master) if (text or "").lstrip().startswith("#EXTM3U") else None
 
 
 def _hls_is_vod(url, hdr_map):
@@ -5026,9 +5891,19 @@ def _recording_among(candidates, fetch_text, quality=""):
     return media or master
 
 
+_PLAYLIST_REFUSED = {}      # (url, headers) -> monotonic time a 4xx for it stops counting
+_PLAYLIST_REFUSED_FOR = 120
+
+
 def _fetch_playlist(url, hdr_map, timeout=8):
     """GET an .m3u8 with the sniffed headers; return its body text, or None on any error (logging the
-    HTTP status so a wrong guessed name (404) reads differently from a signature-locked one (403))."""
+    HTTP status so a wrong guessed name (404) reads differently from a signature-locked one (403)).
+    A url the site refused with a 4xx other than 429 is not asked for again with the same headers for
+    _PLAYLIST_REFUSED_FOR seconds."""
+    now = time.monotonic()
+    asked = (url, frozenset((hdr_map or {}).items()))
+    if _PLAYLIST_REFUSED.get(asked, 0) > now:
+        return None
     try:
         h = dict(hdr_map or {}); h.setdefault("User-Agent", "Mozilla/5.0")
         with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=timeout) as r:
@@ -5036,6 +5911,11 @@ def _fetch_playlist(url, hdr_map, timeout=8):
     except Exception as e:
         code = getattr(e, "code", None)
         log(f"variants: fetch {_redact_url(url)} -> {('HTTP ' + str(code)) if code else type(e).__name__}")
+        if isinstance(code, int) and 400 <= code < 500 and code != 429:
+            if len(_PLAYLIST_REFUSED) > 200:
+                for k in [k for k, t in _PLAYLIST_REFUSED.items() if t <= now]:
+                    del _PLAYLIST_REFUSED[k]
+            _PLAYLIST_REFUSED[asked] = now + _PLAYLIST_REFUSED_FOR
         return None
 
 
@@ -5238,6 +6118,80 @@ def _headers_list_to_map(headers):
     return out
 
 
+def _hls_ladder(text, base):
+    """The renditions of an HLS master as the proxy offers them to a receiver that changes quality in
+    place: {"rungs": [...], "audio": [...]}, highest first. rungs carry the name, url, size, bitrate and
+    codecs of each video variant. audio holds the separate audio renditions, as playlist lines with
+    absolute urls: those of the group the highest variant names, which every rung then plays with, so
+    a change of quality leaves the audio alone. None when the master has fewer than two variants, or
+    when it does not declare both the video and the audio codec of each one: the player is told the
+    codecs from here, and does not look for them in the media."""
+    variants = _parse_master_variants(base, text or "")
+    if len(variants) < 2:
+        return None
+    sound = lambda v: [c.strip() for c in v["codecs"].split(",") if re.match(r"\s*(mp4a|ac-3|ec-3|opus|flac)", c, re.I)]
+    group = re.search(r'AUDIO="([^"]+)"', variants[0]["inf"])
+    audio = []
+    for ln in (text.splitlines() if group else []):
+        if ln.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in ln and f'GROUP-ID="{group.group(1)}"' in ln:
+            audio.append(re.sub(r'URI="([^"]+)"',
+                                lambda m: 'URI="' + urllib.parse.urljoin(base, m.group(1)) + '"', ln.strip()))
+    rungs = []
+    for v in variants:
+        video = [c.strip() for c in v["codecs"].split(",") if c.strip() and c.strip() not in sound(v)]
+        with_audio = sound(variants[0] if audio else v)
+        if not video or not with_audio or (group and not audio):
+            return None
+        size = re.search(r"RESOLUTION=(\d+x\d+)", v["inf"])
+        rate = re.search(r"FRAME-RATE=([\d.]+)", v["inf"])
+        span = re.search(r"VIDEO-RANGE=(\w+)", v["inf"])
+        rungs.append({"name": v["quality"], "url": v["url"], "height": v["height"], "tbr": v["bw"] / 1000,
+                      "fps": int(round(float(rate.group(1)))) if rate else 0, "vcodec": video[0],
+                      "codecs": ",".join([video[0]] + with_audio), "size": size.group(1),
+                      "range": span.group(1) if span else ""})
+    return {"rungs": rungs, "audio": audio}
+
+
+def _ladder_master(ladder):
+    """The master playlist of a ladder (see _hls_ladder). Each variant is /v/<name>.m3u8, the name the
+    receiver is asked for a rendition by. No two variants carry the same bandwidth, since the receiver
+    opens on a rendition by allowing its bandwidth alone."""
+    out, used = ["#EXTM3U", "#EXT-X-VERSION:6"] + ladder["audio"], set()
+    group = re.search(r'GROUP-ID="([^"]+)"', ladder["audio"][0]) if ladder["audio"] else None
+    for f in ladder["rungs"]:
+        bw = max(1, int(f["tbr"] * 1000))
+        while bw in used:
+            bw += 1
+        used.add(bw)
+        out.append(f'#EXT-X-STREAM-INF:BANDWIDTH={bw},RESOLUTION={f["size"]},CODECS="{f["codecs"]}"'
+                   + (f',FRAME-RATE={f["fps"]}' if f["fps"] else "")
+                   + (f',VIDEO-RANGE={f["range"]}' if f["range"] else "")
+                   + (f',AUDIO="{group.group(1)}"' if group else "") + ",CLOSED-CAPTIONS=NONE")
+        out.append(f'/v/{f["name"]}.m3u8')
+    return "\n".join(out) + "\n"
+
+
+def _rung_listing(text):
+    """A rendition's media playlist with its discontinuity sequence stated, 0 when it gives none. A
+    player that appends HLS in sequence places media by its time in the listing only at the start of a
+    numbered discontinuity range, and it has to do so after a change of rendition drops buffer."""
+    if "#EXTINF" not in text or "#EXT-X-DISCONTINUITY-SEQUENCE" in text:
+        return text
+    return text.replace("#EXTM3U", "#EXTM3U\n#EXT-X-DISCONTINUITY-SEQUENCE:0", 1)
+
+
+def _ladder_choice(ladder, quality):
+    """The renditions of an HLS ladder to play for a picked quality, first choice first (see
+    _rendition_choice). H.264 taller than most decoders take is left for last unless it was picked.
+    Empty for a pick that is neither best nor a size, such as the sound alone."""
+    if quality != "best" and not re.match(r"\d+p", quality):
+        return []
+    names = _rendition_choice(ladder["rungs"], quality, max_h=1 << 16) or ladder["rungs"][-1:]
+    tall = [f for f in names if f["height"] > _H264_MAXH and _codec_family(f["vcodec"]) == "h264"
+            and f["name"] != quality]
+    return [f for f in names if f not in tall] + tall
+
+
 def _resolve_sniffed_master(urls, hdr_map):
     """From the HLS URLs a tab sniffed (newest-first), return (master_url, variants): the URL that is (or
     leads to) the multi-quality master and its video variants, highest-first. A player fetches the master
@@ -5388,10 +6342,11 @@ def _classify_stream(urls, hdr_map, probe_media=True):
     model = {"source": src, "role": "master" if variants else "media", "variants": variants,
              "video_codec": variants[0]["vcodec"] if variants else "", "container": "?",
              "live": True, "low_latency": False, "separate_av": False, "encryption": "",
-             "castable": bool(src), "reason": ""}
+             "castable": bool(src), "reason": "", "ladder": None}
     # A resolved master tells us the delivery shape: whether audio is a separate rendition and whether it
     # is low-latency.
     if master_text and variants:
+        model["ladder"] = _hls_ladder(master_text, master_url)
         model["separate_av"] = "#EXT-X-MEDIA:TYPE=AUDIO" in master_text
         if "#EXT-X-PART" in master_text or "PRELOAD-HINT" in master_text:
             model["low_latency"] = True
@@ -5547,6 +6502,40 @@ def _ffmpeg_bin():
     return cand or None
 
 
+def _yt_whole(info):
+    """Whether YouTube serves the source URLs of a resolve through to the end. It gives out some that
+    play for the first minute and answer 403 past it, every format of that resolve alike, so two
+    bytes near the end of one tell."""
+    f = next((f for f in info.get("formats") or [] if f.get("url") and f.get("protocol") == "https"
+              and f.get("filesize") and "none" in (f.get("vcodec"), f.get("acodec"))), None)
+    if info.get("is_live") or not f:
+        return True
+    at = int(f["filesize"] * 0.95)
+    ua = (f.get("http_headers") or {}).get("User-Agent") or "Mozilla/5.0"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(
+                f["url"], headers={"User-Agent": ua, "Range": f"bytes={at}-{at + 1}"}), timeout=6):
+            return True
+    except urllib.error.HTTPError as e:
+        return e.code != 403
+    except OSError:
+        return True
+
+
+def _yt_info(cmd, page_url, tries=4):
+    """What yt-dlp reads off a YouTube page, asked again while its source URLs stop after the first
+    minute. The last answer is returned when none of them goes further."""
+    for n in range(tries):
+        out = subprocess.run(cmd + ["-J", "--no-warnings", "--no-playlist", "--", page_url],
+                             capture_output=True, text=True, timeout=45, creationflags=NO_WINDOW)
+        info = json.loads(out.stdout or "") or {}
+        if _yt_whole(info):
+            break
+        log("cast: youtube gave urls that stop after the first minute"
+            + ("; asking for new ones" if n + 1 < tries else ""))
+    return info
+
+
 def _resolve_youtube(page_url, max_h=2160, itag=None, codecs="avc"):
     """yt-dlp resolve for a YouTube URL. Returns {'kind':'vod', 'video':url, 'audio':url, 'ua':ua,
     'height':h, ...} for a recorded video (streamlink only exposes 360p for those; yt-dlp reaches the
@@ -5559,9 +6548,7 @@ def _resolve_youtube(page_url, max_h=2160, itag=None, codecs="avc"):
     if not cmd:
         return None
     try:
-        out = subprocess.run(cmd + ["-J", "--no-warnings", "--no-playlist", "--", page_url],
-                             capture_output=True, text=True, timeout=45, creationflags=NO_WINDOW)
-        info = json.loads(out.stdout or "")
+        info = _yt_info(cmd, page_url)
     except Exception as e:
         log(f"cast: yt-dlp resolve failed: {type(e).__name__}: {str(e)[:80]}")
         return None
@@ -5576,10 +6563,16 @@ def _resolve_youtube(page_url, max_h=2160, itag=None, codecs="avc"):
         return None
     def _vok(f):
         # codecs="avc": H.264 only (what remuxes into MPEG-TS and decodes on every Cast target).
-        # codecs="any": the mp4-contained codecs (AV1/H.264) the as-is DASH path can index and play;
-        # VP9 rides WebM, whose index this path doesn't parse.
+        # codecs="any": the mp4-contained codecs (AV1/H.264). VP9 comes in WebM and is offered through
+        # the ladder below.
         vc = f.get("vcodec") or ""
         return vc.startswith("avc") if codecs == "avc" else vc.startswith(("av01", "avc"))
+    # Heights of the formats that can't be the main pick here: when one of those is asked for, the
+    # main pick is another codec, no taller than it.
+    unserved = {str(f.get("format_id")): f["height"] for f in fmts
+                if f.get("height") and f.get("vcodec") not in (None, "none") and not _vok(f)}
+    if itag and str(itag) in unserved:
+        max_h, itag = min(max_h, unserved[str(itag)]), None
     if itag:
         vids = [f for f in fmts if str(f.get("format_id")) == str(itag) and _direct(f)
                 and _vok(f) and f.get("acodec") in (None, "none")]
@@ -5597,8 +6590,20 @@ def _resolve_youtube(page_url, max_h=2160, itag=None, codecs="avc"):
             sdr = 1 if (f.get("dynamic_range") or "SDR") == "SDR" else 0   # prefer SDR (lighter to render than HDR)
             return (f.get("height") or 0, f.get("fps") or 0, sdr, codec_pref, f.get("tbr") or 0)
         v = max(vids, key=_vrank)
-    v_avc = None
+    v_avc, ladder = None, []
     if codecs == "any":
+        # Every rendition the full manifest lists, for the receiver to play what the device decodes:
+        # one per codec, height, frame rate and dynamic range.
+        best = {}
+        for f in fmts:
+            fam = _yt_codec_family(f.get("vcodec"))
+            if not (_direct(f) and f.get("acodec") in (None, "none") and f.get("height")
+                    and fam in ("AV1", "H.264", "VP9")):
+                continue
+            k = (fam, f["height"], int(f.get("fps") or 0), _is_hdr(f))
+            if k not in best or (f.get("tbr") or 0) > (best[k].get("tbr") or 0):
+                best[k] = f
+        ladder = list(best.values())
         # the as-is DASH path needs mp4 audio too (opus rides WebM); the remux re-encodes to AAC anyway
         auds = [f for f in auds if (f.get("acodec") or "").startswith("mp4a")] or auds
         # companion H.264 rendition for the manifest: the player keeps a variant every TV decodes and
@@ -5620,13 +6625,57 @@ def _resolve_youtube(page_url, max_h=2160, itag=None, codecs="avc"):
     ua = (v.get("http_headers") or {}).get("User-Agent") or "Mozilla/5.0"
     return {"kind": "vod", "video": v["url"], "audio": a["url"], "ua": ua, "height": v.get("height"),
             # the picked format dicts and runtime feed the on-demand DASH manifest
-            "v": v, "a": a, "v_avc": v_avc, "duration": info.get("duration"),
+            "v": v, "a": a, "v_avc": v_avc, "ladder": ladder, "duration": info.get("duration"),
             # exact format pair for the parallel yt-dlp download of the complete file (chunked, so it
             # runs at line rate where a plain streamed fetch of the same URL is throttled to about
             # playback speed). The file keeps the same H.264 pick as the stream: TV receivers decode
             # H.264 universally, while an AV1 or VP9 file can render black or crash the receiver app.
             "fmt": (f"{v.get('format_id')}+{a.get('format_id')}"
                     if v.get("format_id") and a.get("format_id") else "")}
+
+
+def _rendition_name(f):
+    """The name a rendition goes by in the manifest, in its served file and in what the receiver is
+    asked to play."""
+    return f.get("name") or "v" + re.sub(r"[^\w-]", "-", str(f.get("format_id") or ""))
+
+
+def _is_hdr(f):
+    return "HDR" in (f.get("dynamic_range") or "").upper()
+
+
+def _mpd_codec(f):
+    """The full codec string of a rendition. yt-dlp gives VP9 without its profile and level,
+    which a device needs to tell whether it can decode the rendition."""
+    vc = f.get("vcodec") or ""
+    if vc not in ("vp9", "vp9.2"):
+        return vc
+    h, fast = f.get("height") or 0, (f.get("fps") or 0) > 30
+    level = next((hi if fast else lo for top, lo, hi in (
+        (144, 11, 11), (240, 20, 21), (360, 21, 30), (480, 30, 31), (720, 31, 40), (1080, 40, 41),
+        (1440, 50, 50), (2160, 50, 51)) if h <= top), 61)
+    return f"vp09.02.{level}.10.01.09.16.09.00" if vc == "vp9.2" else f"vp09.00.{level}.08"
+
+
+def _rendition_choice(ladder, quality, max_h=2160):
+    """The renditions of a ladder to play for a picked quality, first choice first. The receiver plays
+    the first one its device decodes, so the one picked is followed by all the others no taller than
+    it. HDR is played only when picked. Empty when the ladder does not hold the format picked."""
+    im, qm = re.match(r"itag:(\w+)$", quality or ""), re.match(r"(\d+)p", quality or "")
+    picked = None
+    top = int(qm.group(1)) if qm else max_h
+    if im:
+        picked = next((f for f in ladder if str(f.get("format_id")) == im.group(1)), None)
+        if not picked:
+            return []
+        top = picked.get("height") or 0
+    elif qm:
+        picked = next((f for f in ladder if f.get("name") == quality), None)
+    order = {"AV1": 2, "H.264": 1, "VP9": 0}
+    rest = sorted((f for f in ladder if f is not picked and not _is_hdr(f) and (f.get("height") or 0) <= top),
+                  key=lambda f: (f.get("height") or 0, f.get("fps") or 0,
+                                 order.get(_yt_codec_family(f.get("vcodec")), -1), f.get("tbr") or 0), reverse=True)
+    return ([picked] if picked else []) + rest
 
 
 def _youtube_format_urls(page_url, format_ids):
@@ -5636,9 +6685,7 @@ def _youtube_format_urls(page_url, format_ids):
     if not cmd:
         return {}
     try:
-        out = subprocess.run(cmd + ["-J", "--no-warnings", "--no-playlist", "--", page_url],
-                             capture_output=True, text=True, timeout=45, creationflags=NO_WINDOW)
-        fmts = json.loads(out.stdout or "").get("formats") or []
+        fmts = _yt_info(cmd, page_url).get("formats") or []
     except Exception as e:
         log(f"cast: yt-dlp re-resolve failed: {type(e).__name__}: {str(e)[:80]}")
         return {}
@@ -5678,10 +6725,32 @@ def _dash_url_refresher(page_url, format_ids, upstreams, min_gap=10.0):
     return refresh
 
 
+def _webm_ranges(head):
+    """(init_end, index_start, index_end) of a DASH WebM from its first bytes: the header runs up to
+    the Cues element, which is the index. None when no Cues come before the first cluster."""
+    def number(o, marked):
+        n = 9 - head[o].bit_length()             # the leading zeros of the first byte give the length
+        v = int.from_bytes(head[o:o + n], "big")
+        return (v if marked else v & ((1 << (7 * n)) - 1)), n
+    o = 0
+    try:
+        while o < len(head) - 16:
+            eid, n = number(o, True)
+            size, m = number(o + n, False)
+            if eid == 0x1C53BB6B:                # Cues
+                return (o - 1, o, o + n + m + size - 1)
+            if eid == 0x1F43B675:                # Cluster
+                break
+            o += n + m if eid == 0x18538067 else n + m + size     # into the Segment, past anything else
+    except IndexError:
+        pass
+    return None
+
+
 def _probe_dash_ranges(url, ua):
-    """Locate the header and index of a DASH mp4 by fetching its first bytes and walking the box
-    tree. Returns (init_end, index_start, index_end) byte offsets (init = ftyp+moov, index = sidx),
-    or None when the layout isn't the expected fragmented mp4."""
+    """Locate the header and index of a DASH mp4 or WebM by fetching its first bytes and walking the
+    box tree. Returns (init_end, index_start, index_end) byte offsets (in an mp4, init = ftyp+moov and
+    index = sidx), or None when the layout isn't the expected one."""
     req = urllib.request.Request(url, headers={"Range": "bytes=0-262143", "User-Agent": ua})
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
@@ -5689,6 +6758,11 @@ def _probe_dash_ranges(url, ua):
     except Exception as e:
         log(f"cast: DASH probe fetch failed: {type(e).__name__}: {str(e)[:60]}")
         return None
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        found = _webm_ranges(head)
+        if not found:
+            log("cast: DASH probe found no WebM index ahead of the media")
+        return found
     off, moov_end, sidx = 0, 0, None
     while off + 8 <= len(head):
         size = int.from_bytes(head[off:off + 4], "big")
@@ -5710,7 +6784,7 @@ def _probe_dash_ranges(url, ua):
 
 
 def _build_mpd(duration, vlist, a):
-    """On-demand DASH manifest over the proxied DASH files (video<i>.mp4 / audio.mp4 next to it).
+    """On-demand DASH manifest over the proxied DASH files (<rendition name>.mp4 / audio.mp4 next to it).
     It declares the full runtime up front and carries the header/index byte ranges, so the player
     shows the complete timeline immediately and fetches any fragment with one range request. One
     video AdaptationSet per rendition: the player keeps only the variants this device can decode,
@@ -5722,14 +6796,14 @@ def _build_mpd(duration, vlist, a):
            'profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" '
            f'mediaPresentationDuration="PT{float(duration):.3f}S" minBufferTime="PT2S">',
            '  <Period>']
-    for i, v in enumerate(vlist):
+    for v in vlist:
         vr = v["_ranges"]
         vb = int((v.get("tbr") or 5000) * 1000)
-        out += ['    <AdaptationSet contentType="video" mimeType="video/mp4">',
-                f'      <Representation id="v{i}" bandwidth="{vb}" codecs="{v.get("vcodec")}" '
+        out += [f'    <AdaptationSet contentType="video" mimeType="video/{"webm" if v.get("ext") == "webm" else "mp4"}">',
+                f'      <Representation id="{_rendition_name(v)}" bandwidth="{vb}" codecs="{_mpd_codec(v)}" '
                 f'width="{int(v.get("width") or 0)}" height="{int(v.get("height") or 0)}" '
                 f'frameRate="{int(v.get("fps") or 30)}">',
-                f'        <BaseURL>video{i}.mp4</BaseURL>',
+                f'        <BaseURL>{_rendition_name(v)}.mp4</BaseURL>',
                 f'        <SegmentBase indexRange="{vr[1]}-{vr[2]}"><Initialization range="0-{vr[0]}"/></SegmentBase>',
                 '      </Representation>',
                 '    </AdaptationSet>']
@@ -5745,14 +6819,15 @@ def _build_mpd(duration, vlist, a):
     return "\n".join(out)
 
 
-def _make_dash_server(mpd_text, upstreams, ua, tv="", refresh=None):
+def _make_dash_server(mpd_text, upstreams, ua, tv="", refresh=None, mpd_all=""):
     """DASH endpoint for the receiver: serves manifest.mpd and forwards ranged fetches of the DASH
     files (upstreams: local path -> source URL) to the source CDN, so fragments stream on demand (a
     seek anywhere lands with one range request; nothing is fetched ahead). Reachable only by the
     cast target + loopback. Range is not a CORS-safelisted request header, so OPTIONS preflights
     are answered too. When the source refuses a URL (403/410), refresh(path, url) gets a new URL for
     the same file and the fetch is retried once on it. The receiver then sees one slow fragment
-    instead of an error that stops playback."""
+    instead of an error that stops playback. mpd_all, the manifest with every rendition, goes to a
+    receiver that asks for it with all=1, as one that can stay on a chosen rendition does."""
     class _DashHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         def log_message(self, *a):
@@ -5775,7 +6850,8 @@ def _make_dash_server(mpd_text, upstreams, ua, tv="", refresh=None):
                 return
             path = self.path.split("?")[0]
             if path == "/manifest.mpd":
-                body = mpd_text.encode("utf-8")
+                every = mpd_all and re.search(r"[?&]all=1\b", self.path)
+                body = (mpd_all if every else mpd_text).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/dash+xml")
                 self.send_header("Content-Length", str(len(body)))
@@ -5837,6 +6913,33 @@ def _make_dash_server(mpd_text, upstreams, ua, tv="", refresh=None):
     return _DashHandler
 
 
+_H264_ENCODER = {}      # ffmpeg path -> the arguments that encode H.264 with it
+
+
+def _h264_encoder(ff):
+    """The ffmpeg arguments that encode H.264: libx264 where the build has it, else libopenh264,
+    which the LGPL builds carry in its place."""
+    if ff not in _H264_ENCODER:
+        try:
+            names = subprocess.run([ff, "-hide_banner", "-encoders"], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20,
+                                   creationflags=NO_WINDOW).stdout.decode("utf-8", "replace").split()
+        except (OSError, subprocess.SubprocessError):
+            names = []
+        _H264_ENCODER[ff] = (["libopenh264", "-b:v", "5M"] if "libopenh264" in names and "libx264" not in names
+                             else ["libx264", "-preset", "veryfast", "-crf", "21"])
+    return _H264_ENCODER[ff]
+
+
+def _file_relay(url, hdr_map, ext="mp4"):
+    """A loopback http address that serves a remote file to ffmpeg, fetching it with the replayed
+    headers. They stay off ffmpeg's command line and the Cookie goes only to its own site. ffmpeg
+    opens no https connection itself."""
+    relay = ThreadingHTTPServer(("127.0.0.1", 0), make_hls_proxy(url, hdr_map, tv="127.0.0.1", media_kind="file"))
+    threading.Thread(target=relay.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{relay.server_address[1]}/live.{ext}"
+
+
 def _start_youtube_remux(yt, tmpdir):
     """Remux the YouTube H.264 video + audio into a growing MPEG-TS HLS playlist in tmpdir: video is
     copied (no re-encode, so ~free) and audio -> AAC for broad HLS compatibility. Returns the ffmpeg
@@ -5844,14 +6947,14 @@ def _start_youtube_remux(yt, tmpdir):
     ff = _ffmpeg_bin()
     if not ff:
         return None
-    ua = yt["ua"]
+    ua = {"User-Agent": yt["ua"]}
     # -hls_playlist_type event (not vod): ffmpeg rewrites index.m3u8 after every segment, so playback
     # can start while the remux is still running. vod only writes the playlist at the very end, which
     # would stall the cast. All segments are kept (no sliding window), so seeking works; ffmpeg adds
     # #EXT-X-ENDLIST when it finishes, turning it into a fully seekable VOD.
     cmd = [ff, "-nostdin", "-loglevel", "error", "-y",
-           "-user_agent", ua, "-i", yt["video"],
-           "-user_agent", ua, "-i", yt["audio"],
+           "-i", _file_relay(yt["video"], ua),
+           "-i", _file_relay(yt["audio"], ua),
            "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
            "-f", "hls", "-hls_time", "4", "-hls_playlist_type", "event",
            "-hls_flags", "independent_segments",
@@ -6021,7 +7124,7 @@ def _start_transcode_h264(url, hdr_map, tmpdir, begin=0):
     cmd = [ff, "-nostdin", "-loglevel", "error", "-y",
            "-i", "pipe:0",
            "-map", "0:v:0?", "-map", "0:a:0?",
-           "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+           "-c:v", *_h264_encoder(ff), "-pix_fmt", "yuv420p",
            "-profile:v", "high", "-level:v", "4.0",         # pin the codec so the master's CODECS matches (avc1.640028)
            "-force_key_frames", "expr:gte(t,n_forced*4)",   # a keyframe every 4s -> uniform 4s segments
            "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000",
@@ -6444,6 +7547,9 @@ def run_cast(args):
     _tc_state = None    # transcode server state (current encoder proc + seek-restart epochs)
     _yt_fname = "full.mp4"   # the downloaded file's name in the serve dir (extension per container)
     _yt_dash = None     # (mpd, upstreams, ua) when YouTube is served as on-demand DASH
+    _yt_all = ""        # the manifest with every rendition, for a receiver that changes quality in place
+    _yt_ladder = []     # the renditions it lists
+    _hls = None         # the renditions of an HLS source (see _hls_ladder), when its master lists several
     _yt_refresh = None  # gets new DASH source URLs when the source refuses the current ones
     if ("youtube.com" in _page) or ("youtu.be" in _page):
         # A YouTube VOD is served as on-demand DASH: the receiver gets the complete timeline at once
@@ -6462,25 +7568,30 @@ def run_cast(args):
             if not (yt and yt.get("kind") in ("vod", "live")):
                 yt = _resolve_youtube(_page, _maxh, codecs="any")
             if yt and yt.get("kind") == "vod" and float(yt.get("duration") or 0) > 0:
-                _ar = _probe_dash_ranges(yt["audio"], yt["ua"])
-                _vlist, _ups = [], {"/audio.mp4": yt["audio"]}
+                from concurrent.futures import ThreadPoolExecutor
+                _ups = {"/audio.mp4": yt["audio"]}
                 _fids = {"/audio.mp4": yt["a"].get("format_id")}
-                for _vf in (yt["v"], yt.get("v_avc")):
-                    if not _vf:
-                        continue
-                    _vr = _probe_dash_ranges(_vf["url"], yt["ua"])
+                _main = [_vf for _vf in (yt["v"], yt.get("v_avc")) if _vf]
+                _cands = {_rendition_name(_vf): _vf for _vf in (yt.get("ladder") or []) + _main}
+                with ThreadPoolExecutor(max_workers=8) as _ex:
+                    _arf = _ex.submit(_probe_dash_ranges, yt["audio"], yt["ua"])
+                    _found = list(_ex.map(lambda _vf: _probe_dash_ranges(_vf["url"], yt["ua"]), _cands.values()))
+                    _ar = _arf.result()
+                for (_nm, _vf), _vr in zip(_cands.items(), _found):
                     if _vr:
                         _vf["_ranges"] = _vr
-                        _ups[f"/video{len(_vlist)}.mp4"] = _vf["url"]
-                        _fids[f"/video{len(_vlist)}.mp4"] = _vf.get("format_id")
-                        _vlist.append(_vf)
+                        _ups[f"/{_nm}.mp4"] = _vf["url"]
+                        _fids[f"/{_nm}.mp4"] = _vf.get("format_id")
+                _vlist = [_vf for _vf in _main if _vf.get("_ranges")]
                 if _vlist and _ar:
                     yt["a"]["_ranges"] = _ar
+                    _yt_ladder = [_vf for _vf in _cands.values() if _vf.get("_ranges")]
+                    _yt_all = _build_mpd(yt["duration"], _yt_ladder, yt["a"])
                     _yt_dash = (_build_mpd(yt["duration"], _vlist, yt["a"]), _ups, yt["ua"])
                     _yt_refresh = _dash_url_refresher(
                         _page, {k: v for k, v in _fids.items() if v}, _ups)
                     _hs = "+".join(f"{int(_vf.get('height') or 0)}p" for _vf in _vlist)
-                    log(f"cast: youtube VOD -> on-demand DASH ({_hs}, full timeline)")
+                    log(f"cast: youtube VOD -> on-demand DASH ({_hs}, full timeline; {len(_yt_ladder)} renditions)")
                 else:
                     log("cast: DASH index probe failed; using the local remux instead")
         if _yt_dash is None and (yt is None or yt.get("kind") == "vod"):
@@ -6522,17 +7633,31 @@ def run_cast(args):
                 log("cast: ffmpeg not found; falling back to streamlink (360p)")
     if _yt_dash is None and _yt_dir is None and any(
             site in _page for site in ("twitch.tv", "kick.com", "youtube.com", "youtu.be")):
-        resolved = _resolve_hls_url(_page, getattr(args, "quality", None), hdr_map)
+        resolved, _master = _resolve_hls(_page, getattr(args, "quality", None), hdr_map)
         if not resolved:
             # The site answers slowly or not at all now and then; one more ask a moment later
             # usually gets the stream that is there.
             time.sleep(2.0)
-            resolved = _resolve_hls_url(_page, getattr(args, "quality", None), hdr_map)
+            resolved, _master = _resolve_hls(_page, getattr(args, "quality", None), hdr_map)
         if resolved:
             log(f"cast: streamlink resolved {_page.split('//')[-1][:34]} -> HLS (native player)")
             source_url = resolved
             _low_latency = True   # these sources are stable enough to ride closer to the live edge
-            _relink = lambda: _resolve_hls_url(_page, getattr(args, "quality", None), hdr_map)
+            _hls = _master_ladder(_master, hdr_map)
+            _pick = _ladder_choice(_hls, args.quality or "best") if _hls else []
+            if _pick:
+                source_url = _pick[0]["url"]
+            else:
+                _hls = None
+
+            def _relink():
+                """Resolves the page again. The renditions get their new urls, and the source's own is
+                returned."""
+                url, master = _resolve_hls(_page, getattr(args, "quality", None), hdr_map)
+                new = {f["name"]: f["url"] for f in ((_master_ladder(master, hdr_map) if _hls else None) or {}).get("rungs", [])}
+                for f in (_hls or {}).get("rungs", []):
+                    f["url"] = new.get(f["name"], f["url"])
+                return url
         else:
             # A broadcast that has ended leaves nothing to resolve. Record that this cast has no live
             # edge behind it, whatever it ends up playing, so nothing offers a way back to one.
@@ -6549,11 +7674,7 @@ def run_cast(args):
                 # The page itself serves no media, so a cast of it can only fail on the television.
                 # Report the failure to the popup instead, where it reads as the source being down.
                 log(f"cast: could not resolve {_page[:48]} via streamlink; nothing to cast")
-                try:
-                    with open(PROXY_ERR_FILE, "w", encoding="utf-8") as _ef:
-                        json.dump({"code": 503, "ts": time.time()}, _ef)
-                except Exception:
-                    pass
+                _report_cast_error(503, "unavailable")
                 _safe_unlink(PIDFILE); clear_cast_state(); os._exit(1)
 
     # A sniffed HLS master + a resolution picked in the menu -> serve just that variant (no adaptive).
@@ -6579,12 +7700,7 @@ def run_cast(args):
         if (_src_cls[0] == "file" and _src_cls[2] in ("mp4", "m4v", "mov")
                 and _mp4_moov_at_end(source_url, hdr_map)):
             _rf = tempfile.mkdtemp(prefix="slc-ff-")
-            # ffmpeg reads the file through a loopback relay that fetches it with the replayed
-            # headers, so they stay off ffmpeg's command line and the Cookie keeps to its site.
-            _relay = ThreadingHTTPServer(("127.0.0.1", 0), make_hls_proxy(source_url, hdr_map, tv="127.0.0.1",
-                                                                       media_kind="file"))
-            threading.Thread(target=_relay.serve_forever, daemon=True).start()
-            _ff = _start_file_remux(f"http://127.0.0.1:{_relay.server_address[1]}/live.{_src_cls[2]}", {}, _rf)
+            _ff = _start_file_remux(_file_relay(source_url, hdr_map, _src_cls[2]), {}, _rf)
             if _ff:
                 _yt_dir, _yt_ff = _rf, _ff
                 log("cast: direct MP4 is not fast-start (moov at end) -> ffmpeg HLS remux")
@@ -6644,12 +7760,14 @@ def run_cast(args):
         log(f"transcode DASH at {hls_url} -> cast (VOD, instant seek) to {args.cast_name or args.tv}")
     elif _yt_dash is not None:
         httpd = ThreadingHTTPServer((ip, args.port), _make_dash_server(*_yt_dash, tv=args.tv,
-                                                                       refresh=_yt_refresh))
+                                                                       refresh=_yt_refresh, mpd_all=_yt_all))
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         _is_vod, _stream_type = True, "BUFFERED"
         _ct_load = "application/dash+xml"
-        hls_url = f"http://{ip}:{args.port}/manifest.mpd?vod=1"
-        log(f"youtube DASH at {hls_url} -> cast (VOD, instant full seek) to {args.cast_name or args.tv}")
+        # q names the renditions to play, first choice first
+        _want = _rendition_choice(_yt_ladder, _qsel, _maxh) or _vlist
+        hls_url = f"http://{ip}:{args.port}/manifest.mpd?vod=1&q=" + ",".join(_rendition_name(_vf) for _vf in _want)
+        log(f"youtube DASH at {hls_url.split('&q=')[0]} ({_qsel}: {', '.join(_rendition_name(_vf) for _vf in _want[:4])}...) -> cast (VOD, instant full seek) to {args.cast_name or args.tv}")
     elif _yt_dir is not None:
         # Local ffmpeg HLS remux (a YouTube VOD, or a non-fast-start direct file): serve the growing
         # output dir; wait for the first segment before LOAD.
@@ -6732,6 +7850,18 @@ def run_cast(args):
                     log(f"cast: window {_win / 3600:.1f}h, opening at its edge")
             else:
                 log("cast: this live source cannot be replayed from behind its edge; casting the edge")
+        if _kind == "hls" and not _hls and getattr(args, "src_ladder", ""):
+            try:
+                _hls = json.loads(args.src_ladder)
+                _pick = _ladder_choice(_hls, args.quality or "best")[0]
+                if not _is_vod and _pick["url"] != source_url:
+                    # A live variant can want parameters its master leaves out, so the renditions
+                    # stand only if the one to open on answers with a listing.
+                    if "#EXTM3U" not in (_fetch_playlist(_pick["url"], hdr_map, timeout=4) or ""):
+                        log(f"cast: the source does not serve {_pick['name']} from its master; casting the page's own")
+                        _hls = None
+            except (ValueError, TypeError, KeyError, IndexError):
+                _hls = None
         try:
             _fbs = json.loads(args.fallback_media) if args.fallback_media else []
         except Exception:
@@ -6780,7 +7910,8 @@ def run_cast(args):
                                     make_hls_proxy(source_url, hdr_map, tv=args.tv, media_kind=_kind,
                                                    dvr_anchor=_replay_anchor,
                                                    quality="" if args.quality == "best" else args.quality,
-                                                   fallbacks=_fbs, dvr_urls=_dvrs, relink=_relink))
+                                                   fallbacks=_fbs, dvr_urls=_dvrs, relink=_relink,
+                                                   ladder=_hls))
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         # A replayed window is loaded as live: the player keeps refetching it, and the cast framework
         # holds a moving seekable range for it and draws its live bar from that.
@@ -6811,6 +7942,12 @@ def run_cast(args):
             _marks.append("guard=1") # the receiver takes media commands from this sender alone
         _path = ("/window.m3u8" if _win_open
                  else (f"/live.{_container}" if _kind in ("file", "dash") else "/live.m3u8"))
+        if _hls and _path == "/live.m3u8":
+            _want = _ladder_choice(_hls, args.quality or "best")
+            _marks.append("q=" + ",".join(f["name"] for f in _want))   # the ones to play, first choice first
+            log(f"cast: {len(_hls['rungs'])} renditions, opening on {_want[0]['name']}")
+        else:
+            _hls = None
         hls_url = f"http://{ip}:{args.port}{_path}" + ("?" + "&".join(_marks) if _marks else "")
         log(f"{_kind} proxy at {hls_url} -> cast ({'VOD/seekable' if _is_vod else 'live'}) to {args.cast_name or args.tv}")
 
@@ -6837,11 +7974,15 @@ def run_cast(args):
             super().__init__("urn:x-cast:slc")
             self.last = {}
             self.last_at = 0.0
+            self.picked = None       # (request number, rendition) of its last answer to a quality request
 
         def receive_message(self, _message, data):
             if isinstance(data, dict) and data.get("type") == "status":
                 self.last = data
                 self.last_at = time.time()
+                return True
+            if isinstance(data, dict) and data.get("type") == "quality":
+                self.picked = (data.get("n"), str(data.get("id") or ""))
                 return True
             if isinstance(data, dict) and data.get("type") == "tjump":
                 # receiver-detected backward playhead jump (its media element watches itself at
@@ -6857,8 +7998,14 @@ def run_cast(args):
         cc.socket_client.register_handler(slc)
 
     def _quit():
+        # A cast stopped so that another process carries it on leaves the receiver open for it.
         try:
-            if getattr(cc, "app_id", None) == _CAST_RECEIVER_APP:
+            with open(PROXY_KEEP_FILE, encoding="utf-8") as f:
+                carried_on = f.read().strip() == str(os.getpid())
+        except OSError:
+            carried_on = False
+        try:
+            if getattr(cc, "app_id", None) == _CAST_RECEIVER_APP and not carried_on:
                 try:
                     slc.send_message({"type": "stop"})
                 except Exception:
@@ -6906,6 +8053,9 @@ def run_cast(args):
             time.sleep(0.5)
         return getattr(cc, "app_id", None) == app
 
+    # A receiver left open by the cast this one carries on keeps its screen: sw=1 has the load go
+    # without the loading logo.
+    _carry_on = getattr(args, "carry_on", False) and getattr(cc, "app_id", None) == _CAST_RECEIVER_APP
     if not _launch(_CAST_RECEIVER_APP) and _CAST_RECEIVER_APP != _CAST_DEFAULT_APP:
         # The device did not bring the receiver up: it refused the launch, for whatever reason, or
         # it never answered. The cast goes on with the default receiver, and a marker file tells
@@ -6944,6 +8094,8 @@ def run_cast(args):
     # names the offset and the receiver starts there. A replayed window counts from its oldest
     # segment, so it takes an offset too; a plain live edge has no earlier point to open at.
     _sa = getattr(args, "start_at", -1)
+    if _carry_on:
+        _first = (_first[0] + ("&" if "?" in _first[0] else "?") + "sw=1",) + _first[1:]
     _open_at = (max(0.0, args.dvr_start) if _start_in_dvr
                 else (max(0.0, _sa) if _sa >= 0 and (_first[2] == "BUFFERED" or _REPLAY["anchor"] or _win_open)
                       else None))
@@ -7035,6 +8187,7 @@ def run_cast(args):
                                    # runtime restarts takes up to a minute to answer again
     MAX_RELAUNCHES = 2
     ended_idle_since = 0.0         # since when the receiver has had nothing to play after the broadcast ended
+    vod_idle_since = 0.0           # since when the receiver has sat idle after what it played was over
     tele = 0                       # telemetry heartbeat (log latency/buffer every ~10s)
     last_stalls = 0
     stall_times = []               # when the receiver reported each stall
@@ -7109,6 +8262,207 @@ def run_cast(args):
         else:
             _at = t if t is not None else max(0.0, _span - behind)
             _play(_win_sw, _ct_load, title=_title, stream_type="LIVE", current_time=max(0.0, _at))
+
+    _ladder = _hls["rungs"] if _hls else _yt_ladder     # the renditions the receiver can change between
+    _yt_bad = set()            # renditions this device declared and then failed to play
+    # The rendition on screen: when it was selected (since), the decoded and dropped frame counts that
+    # later readings are compared with (base), the last playhead position (t) and when it was read (at),
+    # the last seek (moved) and the times it ran out of buffer (stalls).
+    watch = {"since": time.monotonic(), "base": None, "t": 0.0, "at": 0.0, "moved": 0.0, "stalls": []}
+
+    def _open_on(names):
+        """Have the next load of this cast open on the first of these renditions the device decodes."""
+        nonlocal hls_url, hls_url_sw
+        hls_url = re.sub(r"([?&]q=)[^&]*", lambda m: m.group(1) + ",".join(names), hls_url)
+        hls_url_sw = hls_url + _sw_sep + "sw=1"
+
+    def _playing_name():
+        vq = (slc.last or {}).get("vq")
+        return vq if vq and any(_rendition_name(f) == vq for f in _ladder) else ""
+
+    def _drop_failed(why):
+        """A rendition the device said it decodes and then refused is left out of this cast."""
+        m = re.search(r"[?&]q=([^&]*)", hls_url)
+        names = [x for x in (m.group(1).split(",") if m else []) if x]
+        name = _playing_name() or watch.get("name") or (names[0] if names else "")
+        rest = [x for x in names if x != name]
+        # only decoder errors count: a network error says nothing about the rendition
+        if _hls and played:
+            return             # it did play, so the error is the broadcast's
+        if not (_ladder and name and rest and re.search(r"shaka/(102|104|110)\b|code=3\d{3}\b|media=[34]/", why or "")):
+            return
+        _yt_bad.add(name)
+        _open_on(rest)
+        log(f"cast: the device does not play {name} after all; going on with {rest[0]}")
+
+    def _watch_rendition():
+        """Step down from a rendition the device decodes too slowly, or the network does not carry,
+        while the quality is the automatic one. One the viewer picked is left alone."""
+        if not _ladder or getattr(args, "hold_quality", False) or cur_src != "live":
+            return
+        now, cur = time.monotonic(), _playing_name()
+        try:
+            t = float((slc.last or {}).get("t") or 0)
+        except (TypeError, ValueError):
+            return
+        if watch["at"] and abs((t - watch["t"]) - (now - watch["at"])) > 6:
+            watch["moved"] = now             # a seek: the wait after it is not the rendition's
+        watch.update(t=t, at=now)
+        if not cur:
+            return
+        if cur != watch.get("name"):
+            watch.update(name=cur, since=now, base=None, stalls=[])
+        ps = re.search(r"@(\d+)k est=(\d+)k dec=(\d+) drop=(\d+)", str((slc.last or {}).get("ps") or ""))
+        if not ps or st != "playing" or now - max(watch["since"], watch["moved"], last_load_at) < 15:
+            watch["base"] = None
+            return
+        _rate, est, dec, drop = (int(x) for x in ps.groups())
+        if not watch["base"] or dec < watch["base"][1] or drop < watch["base"][2]:
+            watch["base"] = (now, dec, drop)
+        shown = dec - watch["base"][1]
+        lost = drop - watch["base"][2]
+        slow = shown > 300 and lost > 0.2 * shown
+        # an HLS source can run late by itself, so its stalls do not count here; for the network, only
+        # the measured link to the TV steps it down
+        starved = not _hls and sum(1 for x in watch["stalls"] if now - x < 90) >= 2
+        if now - watch["base"][0] > 30:
+            watch["base"] = (now, dec, drop)
+        if not (slow or starved):
+            return
+        have = next(f for f in _ladder if _rendition_name(f) == cur)
+        size = (have.get("height") or 0, have.get("fps") or 0)
+        lower = [f for f in _rendition_choice(_ladder, "best", size[0])
+                 if (f.get("height") or 0, f.get("fps") or 0) < size and _rendition_name(f) not in _yt_bad]
+        if starved:
+            # only bitrates well under what the network has been measured to carry
+            lower = [f for f in lower if (f.get("tbr") or 0) < 0.7 * est] or lower[-1:]
+        if not lower:
+            return
+        log(f"cast: {cur} is too much for " + (f"the network (about {est // 1000} Mb/s)" if starved
+            else f"the device ({lost} of {shown} frames dropped)") + "; stepping down")
+        watch["stalls"] = []
+        _switch_quality(f"{lower[0].get('height')}p{lower[0].get('fps') or ''}", secrets.token_hex(4), lower)
+
+    def _switch_quality(val, n, among=None):
+        """Ask the receiver to go on with another rendition of the video it is playing. True once it
+        has selected one; False when this source or this receiver cannot, or it does not answer."""
+        if not _ladder or cur_src != "live" or not _ver_at_least((slc.last or {}).get("ver"), (1, 61)):
+            return False
+        want = [f for f in among or (_ladder_choice(_hls, val) if _hls else _rendition_choice(
+                    _yt_ladder, val, int(os.environ.get("SLC_YT_MAXH", "2160") or 2160)))
+                if _rendition_name(f) not in _yt_bad]
+        if not want:
+            log(f"cast: quality {val} is not among the renditions on offer")
+            return False
+        names = [_rendition_name(f) for f in want]
+        slc.picked = None
+        try:
+            slc.send_message({"type": "quality", "ids": names, "n": n})
+        except Exception as e:
+            log(f"cast: quality request failed: {type(e).__name__}: {str(e)[:60]}")
+            return False
+        end = time.monotonic() + 3
+        while time.monotonic() < end and not (slc.picked and slc.picked[0] == n):
+            time.sleep(0.05)
+        got = slc.picked[1] if slc.picked and slc.picked[0] == n else ""
+        if not got:
+            log(f"cast: the receiver did not take quality {val} ({','.join(names)})")
+            return False
+        _open_on(names)            # a later reload of this cast opens on the same rendition
+        watch.update(since=time.monotonic(), base=None)
+        log(f"cast: quality {val} -> {got}, without reloading")
+        return True
+
+    def _position():
+        """Where the video is playing, in seconds, or -1 for a source that has no timeline of its own."""
+        if _stream_type != "BUFFERED" or cur_src != "live":
+            return -1.0
+        t = seen_t[0] if seen_t[1] == cur_src else 0.0
+        if t and (slc.last or {}).get("state") == "playing":
+            t += min(5.0, max(0.0, time.time() - slc.last_at))
+        return round(t, 1) if t else -1.0
+
+    commanded = [0.0]              # when the popup last played or paused, by the monotonic clock
+
+    def _in_window():
+        """Whether the cast is playing a window kept behind a live edge."""
+        return bool(cur_src == "win" or (cur_src == "live" and _stream_type == "LIVE"
+                                         and (_REPLAY["anchor"] or _win_open)))
+
+    def _live_range():
+        """The receiver's live range as (start, end), or None. Moving by distance from its end takes
+        a receiver from 1.36 on."""
+        lr = (slc.last or {}).get("lsr")
+        if isinstance(lr, list) and len(lr) >= 2 and _ver_at_least(slc.last.get("ver"), (1, 36)):
+            return float(lr[0]), float(lr[1])
+        return None
+
+    tv_sound, chosen_sound = _RenderVolume(), _ChosenSound(args.tv)
+
+    def _fixed_volume():
+        """Whether the device refuses volume changes over Cast. Several TVs do, and take them as DLNA
+        renderers."""
+        return str(getattr(getattr(cc, "status", None), "volume_control_type", "")).lower() == "fixed"
+
+    def _player_do(cmd, value):
+        if cmd == "pause":
+            mc.pause(timeout=4)
+            commanded[0] = time.monotonic()
+        elif cmd == "play":
+            at, edge = _player_now(), _live_range()
+            mc.play(timeout=4)
+            commanded[0] = time.monotonic()
+            # a broadcast with no window behind it resumes at its edge
+            if edge and at["live"] and not _in_window() and (at["lag"] or 0) > 4:
+                slc.send_message({"type": "behind", "s": 0})
+        elif cmd == "behind" and (_in_window() or (value == 0 and cur_src == "live" and _stream_type == "LIVE")):
+            slc.send_message({"type": "behind", "s": value})     # 0 is the edge, which every broadcast has
+        elif cmd == "seek" and (cur_src == "dvr" or _stream_type == "BUFFERED"):
+            # without a resumeState the receiver stays paused or playing, as it was
+            mc.send_message({"type": "SEEK", "mediaSessionId": mc.status.media_session_id, "currentTime": value},
+                            inc_session_id=True)
+        elif cmd in ("volume", "mute", "unmute") and (chosen_sound.now() or _fixed_volume()):
+            (chosen_sound.now() or tv_sound).do(cmd, value)
+        elif cmd == "volume":
+            cc.set_volume(min(100.0, value) / 100, timeout=4)
+        elif cmd in ("mute", "unmute"):
+            cc.set_volume_muted(cmd == "mute", timeout=4)
+
+    def _player_now():
+        """What the popup's player controls show. The receiver's own report is up to two seconds
+        old, so right after a play or a pause the state comes from the media status."""
+        own = slc.last if _CAST_RECEIVER_APP != _CAST_DEFAULT_APP else None
+        told = str(getattr(mc.status, "player_state", "") or "").lower()
+        if own:
+            st, t = own.get("state"), own.get("t")
+            if t is not None and st == "playing":
+                t += min(5.0, max(0.0, time.time() - slc.last_at))
+            if time.monotonic() - commanded[0] < 3 and told in ("playing", "paused"):
+                st = told
+        else:
+            st, t = told, getattr(mc.status, "adjusted_current_time", None)
+        live = cur_src != "dvr" and _stream_type == "LIVE"
+        start, end, seek, lag = 0.0, None, False, None
+        if live:
+            edge = _live_range()
+            if edge and own.get("t") is not None:
+                lag = round(max(0.0, edge[1] - float(own["t"])), 1)
+            if edge and _in_window():
+                start, end, seek = edge[0], edge[1], True
+        else:
+            dur = getattr(mc.status, "duration", None)
+            if dur and 0 < dur < 1e7:
+                end, seek = round(float(dur), 1), True
+        vol = getattr(cc, "status", None)
+        if _fixed_volume():
+            own_sound = tv_sound
+            if not chosen_sound.now():
+                tv_sound.follow(cc.cast_info.host)
+        else:
+            own_sound = (round(vol.volume_level * 100), bool(vol.volume_muted)) if vol else (None, False)
+        return {"state": st if st in ("playing", "paused", "buffering") else "idle",
+                "t": None if t is None else round(float(t), 1), "start": start, "end": end, "live": live,
+                "lag": lag, "seek": seek, "pause": True, **chosen_sound.report(own_sound)}
     _safe_unlink(PROXY_CTL_FILE)   # a stale switch request from an earlier cast must not fire here
     _ctl_seen = 0.0
     MAX_LOAD_ATTEMPTS = 5          # if the receiver reports a load error before playback starts, the
@@ -7120,7 +8474,7 @@ def run_cast(args):
     LOAD_STUCK_AFTER = 6           # ...and only once the buffer has stopped growing for this long: a
                                    # LOAD still filling its buffer is working, however long it takes
     while True:
-        time.sleep(POLL)
+        _serve_player(POLL, _player_do, _player_now)
         try:
             connected = bool(cc.socket_client and cc.socket_client.is_connected)
         except Exception:
@@ -7332,7 +8686,8 @@ def run_cast(args):
                     # a position, is not the live edge, and a retry aimed there lands somewhere the
                     # viewer never asked for. Nothing has played yet here, so the opening load is
                     # still what the cast is meant to be showing.
-                    _play(_first[0], _first[1], title=_title, stream_type=_first[2], **_open_kw)
+                    _drop_failed(err)
+                    _play(_first[0] if _start_in_dvr or not _ladder else hls_url, _first[1], title=_title, stream_type=_first[2], **_open_kw)
                     last_load_at = last_progress_at = time.monotonic()
                     deepest_buf = -1.0      # the new LOAD buffers from zero
                 except Exception as e:
@@ -7342,19 +8697,49 @@ def run_cast(args):
                 log(f"cast: still failing after {MAX_LOAD_ATTEMPTS} loads ({err or 'nothing reported'}); "
                     f"source may be down "
                     f"or too slow to start; re-cast to retry")
+                _report_cast_error(504, "no_play")
+        # A finished video leaves the receiver idle at its end. The cast closes after three seconds of
+        # that, unless a player error or a recent load explains it. Closing takes the receiver off the TV.
+        # A broadcast that ended, or that was stopped from another device, leaves it idle too, with that
+        # as the idle reason. The cast then closes after ten seconds.
+        _over = ""
+        if (played and st == "idle" and not (err and err.startswith("shaka/"))
+                and time.monotonic() - last_load_at > 15):
+            if _stream_type == "BUFFERED":
+                _over = "the video played to its end"
+            elif cur_src == "live" and not _WIN["ended_at"]:
+                _over = {"FINISHED": "the broadcast ended",
+                         "CANCELLED": "the playback was stopped"}.get(
+                             getattr(mc.status, "idle_reason", None), "")
+        if _over:
+            if vod_idle_since == 0.0:
+                vod_idle_since = time.monotonic()
+            elif time.monotonic() - vod_idle_since > (3 if _stream_type == "BUFFERED" else 10):
+                log(f"cast: {_over}; closing the cast")
+                break
+        else:
+            vod_idle_since = 0.0
         # A stream that errors out MID-play parks the session idle even though the source usually
         # recovers: a live playlist can advertise a segment its CDN never serves, which kills playback
         # with plenty still buffered, while a fresh LOAD re-anchors past the hole at the live edge (a
         # VOD resumes at its position). Fire only on a fresh fatal error, so a stream that simply
         # finished (idle with a long-stale error report) is left alone; bounded, so one dying over and
-        # over ends up parked instead of looping.
+        # over ends up reported instead of looping. A reload clears the receiver's error, so one
+        # still there eight seconds after a reload is the reload's own, even when it reads the same.
+        _refailed = mid_reloads and time.monotonic() - last_load_at > 8
+        if (played and st == "idle" and err and err.startswith("shaka/") and _refailed
+                and mid_reloads >= MAX_MID_RELOADS and not gave_up):
+            gave_up = True
+            log(f"cast: still failing after {MAX_MID_RELOADS} reloads ({err.split(' ')[0]})")
+            _report_cast_error(504, "no_play")
         if (played and st == "idle" and err and err.startswith("shaka/")
-                and err_changed_at and (time.monotonic() - err_changed_at) < 30
+                and (_refailed or (err_changed_at and (time.monotonic() - err_changed_at) < 30))
                 and mid_reloads < MAX_MID_RELOADS):
             mid_reloads += 1
             # Recover the source the cast is ON (see _reload_target). Whether the position can be
             # read depends on the load in the player rather than on the source the cast was
             # built from.
+            _drop_failed(err)
             _re_url, _re_ct, _re_type, pos, _what = _reload_target()
             log(f"cast: stream errored mid-play ({err.split(' ')[0]}); reloading the {_what} "
                 f"({mid_reloads}/{MAX_MID_RELOADS})"
@@ -7470,6 +8855,13 @@ def run_cast(args):
                     last_load_at = time.monotonic()
                 except Exception as e:
                     log(f"cast: move failed: {type(e).__name__}: {str(e)[:60]}")
+            elif _creq.get("go") == "quality":
+                # An empty value asks for the position alone.
+                _val = str(_creq.get("value") or "")
+                _done = bool(_val) and _switch_quality(_val, _creq.get("n"))
+                if _done and _creq.get("hold"):
+                    args.hold_quality = True
+                _write_ipc(PROXY_ANS_FILE, {"n": _creq.get("n"), "ok": _done, "t": _position()})
             elif _creq.get("go") == "live":
                 if cur_src == "win" and not _win_open:
                     _safe_unlink(PROXY_SEEK_FILE)    # the low-latency live has no window to move through
@@ -7500,6 +8892,8 @@ def run_cast(args):
                 log(f"cast: receiver stall (#{stalls}, state {st})")
                 last_stalls = stalls
                 stall_times.append(time.monotonic())
+                if st in ("playing", "buffering") and time.monotonic() - max(watch["since"], watch["moved"], last_load_at) > 15:
+                    watch["stalls"].append(time.monotonic())
                 del stall_times[:-20]
             # The link to the TV against what the quality needs, from segments the proxy already
             # held in full when the TV asked for them: the source's pace plays no part in those.
@@ -7524,6 +8918,7 @@ def run_cast(args):
                                            "ts": time.time(), "pid": os.getpid()}, _lf)
                         except OSError:
                             pass
+            _watch_rendition()
             tele += 1
             if tele >= 7:          # ~ every 10s
                 tele = 0
@@ -7531,7 +8926,7 @@ def run_cast(args):
                     f"t={slc.last.get('t')} cov={slc.last.get('cov')} b0={slc.last.get('b0')} "
                     f"pa={slc.last.get('pa')} rs={slc.last.get('rs')} nl={slc.last.get('nl')} ip={slc.last.get('ip')} want={slc.last.get('want')} lsr={slc.last.get('lsr')} "
                     f"stalls={stalls} err={slc.last.get('err')}"
-                    + "".join(f" {k}={slc.last.get(k)}" for k in ("fs", "ae", "keys", "pr", "cmds", "gd", "rej", "sh", "ps", "ve", "cd")
+                    + "".join(f" {k}={slc.last.get(k)}" for k in ("fs", "ae", "keys", "pr", "cmds", "gd", "rej", "sh", "ps", "vq", "ve", "cd")
                               if slc.last.get(k) is not None))
 
     _quit()
@@ -7558,17 +8953,38 @@ def run_cast(args):
     clear_cast_state()
     os._exit(0)
 
+def _delivers(cmd, wait=15):
+    """Whether this streamlink command puts out any media. One still silent after wait seconds is
+    taken as slow, not as empty."""
+    with tempfile.TemporaryFile() as errf:
+        try:
+            sl = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, creationflags=NO_WINDOW)
+        except OSError as e:
+            log(f"dlna: streamlink spawn failed: {type(e).__name__}: {str(e)[:80]}")
+            return False
+        got = []
+        t = threading.Thread(target=lambda: got.append(sl.stdout.read(188)), daemon=True)
+        t.start()
+        t.join(wait)
+        ok = not got or bool(got[0])
+        sl.kill()
+        sl.wait()
+        t.join(2)
+        sl.stdout.close()
+        if not ok:
+            errf.seek(0)
+            _why = errf.read().decode("utf-8", "replace").strip().splitlines()[-1:]
+            log(f"dlna: the source did not open ({_redact_url(' '.join(_why))[-160:]})")
+        return ok
+
+
 def run_proxy(args):
     control_url = _dlna_control_for(args.tv, getattr(args, "dlna_control", ""))
     if not control_url:
         # Nothing to drive: the set is off, on another network, or serves its description somewhere
         # discovery did not find. The cast ends here with an error the popup picks up.
         log(f"dlna: {args.tv} serves no device description discovery can reach; is the TV on and on this network?")
-        try:
-            with open(PROXY_ERR_FILE, "w", encoding="utf-8") as _ef:
-                json.dump({"code": 503, "ts": time.time()}, _ef)
-        except OSError:
-            pass
+        _report_cast_error(503, "tv_unreachable")
         _safe_unlink(PIDFILE)
         clear_cast_state()
         os._exit(1)
@@ -7605,34 +9021,73 @@ def run_proxy(args):
     # stream for long; rewritten through ffmpeg on the way, the stream gets a clock and regular
     # tables with the same codecs.
     _remux = _ffmpeg_bin() if any(h in (args.url or "") for h in ("youtube.com", "youtu.be")) else None
+    recording = _Recording(target, args.quality, _headers_list_to_map(hdrs),
+                           known_live=bool(args.src_kind) and not args.src_vod, known_vod=bool(args.src_vod))
+    _look = threading.Thread(target=recording.length, daemon=True)
+    _look.start()
+    # A renderer that connects and gets nothing reports a fault, so the source is opened here first,
+    # and one that cannot be read never reaches it.
+    if not any(_delivers(_streamlink_cmd(*sl_flags, *extra_sl, "--stdout", "--", target, args.quality))
+               for _ in range(2)):
+        log("dlna: the source gives nothing to play; the TV was left alone")
+        _report_cast_error(503, "unavailable")
+        _remove_pidfile()
+        clear_cast_state()
+        os._exit(1)
+    _look.join(3)       # the renderer is told once whether it plays a recording, so the answer is waited for
+    if recording.value:
+        recording.features = DLNA_RECORDED_CF
     httpd = ThreadingHTTPServer((ip, args.port), make_handler(target, args.quality, sl_flags, extra_sl, tv=args.tv,
-                                                              remux=_remux or ""))
+                                                              remux=_remux or "", recording=recording))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     log(f"live HTTP server at {local_url} (live-edge={args.live_edge}, quality={args.quality}"
         + (", remuxed with a clock" if _remux else "") + ")")
-    set_and_play(control_url, local_url, args.title or f"LIVE: {args.url}")
+    try:
+        with open(PUSH_FILE, "w", encoding="utf-8") as _pf:
+            json.dump({"pid": os.getpid(), "control": control_url}, _pf)
+    except OSError:
+        pass
+    atexit.register(_release_renderer, os.getpid())     # stops the renderer when a signal ends the push
+    set_and_play(control_url, local_url, args.title or f"LIVE: {args.url}", recording.features)
     log("pushed (live). Ctrl+C stops the server and playback.")
     if not getattr(args, "no_awake", False):
         _held = _keep_awake(f"Casting to {args.tv}")
         log(f"keeping the computer awake ({_held})" if _held
             else "could not ask the system to stay awake; it may sleep during the cast")
+    player = _DlnaPlayer(control_url, args.dlna_render, args.dlna_render_desc, recording)
     played, gone, retries = False, 0, 0
     DLNA_MAX_RETRIES = 3
+    DLNA_START_WAIT = 60          # seconds a TV gets to start playing, unless it is already taking the stream
+    pushed_at = time.monotonic()
     try:
         while True:
-            time.sleep(2)
-            st = transport_state(control_url)
+            _serve_player(2, player.do, player.now)
+            st = player.state = transport_state(control_url)
             if st in ("PLAYING", "TRANSITIONING"):
                 played, gone, retries = True, 0, 0   # TV is active (playing or buffering)
+            elif (not played and time.monotonic() - pushed_at > DLNA_START_WAIT
+                    and _PUSH["sent"] < 1_000_000):
+                log(f"DLNA: the TV did not start playing in {DLNA_START_WAIT}s (state {st or 'unreadable'}, "
+                    f"it took {_PUSH['sent'] // 1024}KB); shutting down")
+                _report_cast_error(504, "no_play")
+                _stop_renderer(control_url)
+                break
+            elif played and st == "PAUSED_PLAYBACK" and recording.length():
+                gone, retries = 0, 0             # a recording can stay paused; the source waits for it
+            elif played and _PUSH["finished"]:
+                log("the recording played to its end; shutting down proxy")
+                break
             elif played:
                 gone += 1                        # not playing after it started
                 if gone >= 3:  # ~6s
-                    if st in ("STOPPED", "NO_MEDIA"):
+                    if st in ("STOPPED", "NO_MEDIA", "NO_MEDIA_PRESENT"):
                         _el = time.monotonic() - _PUSH["since"] if _PUSH["since"] else 0.0
                         log("TV stopped externally; shutting down proxy"    # clean stop -> user stopped
                             + (f" (it took {_PUSH['sent'] // 1024}KB in {_el:.0f}s; the source had delivered "
                                f"{_PUSH['media']:.0f}s of media; {_PUSH['queued'] // 1024}KB were waiting)"
                                if _PUSH["since"] else ""))
+                        if _PUSH["since"] and not (_PUSH["sent"] or _PUSH["queued"]):
+                            _report_cast_error(503, "unavailable")     # the source gave it nothing to play
                         break
                     # st unreadable/error -> renderer briefly unreachable (a connection blip, not a
                     # deliberate stop) -> re-push a few times before giving up, so it recovers.
@@ -7642,14 +9097,12 @@ def run_proxy(args):
                     retries += 1; gone = 0
                     log(f"DLNA: renderer unreachable (re-push retry {retries}/{DLNA_MAX_RETRIES})")
                     try:
-                        set_and_play(control_url, local_url, args.title or f"LIVE: {args.url}")
+                        set_and_play(control_url, local_url, args.title or f"LIVE: {args.url}", recording.features)
                     except Exception:
                         pass
     except KeyboardInterrupt:
-        try:
-            soap(control_url, "Stop", "<InstanceID>0</InstanceID>")
-        except Exception:
-            pass
+        _stop_renderer(control_url)
+    _safe_unlink(PUSH_FILE)
     httpd.shutdown()
     try:
         os.remove(PIDFILE)
@@ -7680,6 +9133,8 @@ def main():
     ap.add_argument("url", nargs="?", default=DEFAULT_URL, help="stream page URL (any site streamlink supports)")
     ap.add_argument("--tv", default=DEFAULT_TV, help="DLNA renderer IP (the extension sets this per device)")
     ap.add_argument("--dlna-control", default="", help=argparse.SUPPRESS)   # the renderer's AVTransport control url, as discovered
+    ap.add_argument("--dlna-render", default="", help=argparse.SUPPRESS)    # its RenderingControl one, for the volume
+    ap.add_argument("--dlna-render-desc", default="", help=argparse.SUPPRESS)   # and the description of that service
     ap.add_argument("--quality", default="best", help="streamlink quality (best, 720p60, ...)")
     ap.add_argument("--proxy", action="store_true", help="serve as MPEG-TS via our live HTTP server")
     ap.add_argument("--port", type=int, default=8088, help="local proxy port")
@@ -7698,11 +9153,13 @@ def main():
     ap.add_argument("--src-kind", default="", help=argparse.SUPPRESS)       # control's source classification (hls) -> skip the proxy re-probe
     ap.add_argument("--src-vod", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--src-ll", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--src-ladder", default="", help=argparse.SUPPRESS)     # the renditions of its master (JSON, see _hls_ladder)
     ap.add_argument("--title", default="", help="title to show on the renderer (defaults to the URL)")
     ap.add_argument("--meta", action="store_true", help=argparse.SUPPRESS)    # send title, subtitle and image with the load
     ap.add_argument("--thumb", default="", help=argparse.SUPPRESS)            # the page's own image, for that
     ap.add_argument("--others", action="store_true", help=argparse.SUPPRESS)  # let other senders on the network control the cast
     ap.add_argument("--no-awake", action="store_true", help=argparse.SUPPRESS)  # let the computer sleep during the cast
+    ap.add_argument("--carry-on", action="store_true", help=argparse.SUPPRESS)      # goes on with the cast of the process it replaces
     ap.add_argument("--hold-quality", action="store_true", help=argparse.SUPPRESS)  # the viewer picked this quality: never ask for a lower one
     ap.add_argument("--add-header", action="append", default=[], metavar="NAME=VALUE",
                     help="extra HTTP header for streamlink, repeatable (e.g. Referer=..., Cookie=...)")

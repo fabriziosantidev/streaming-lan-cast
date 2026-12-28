@@ -7,20 +7,20 @@
     /* dark (default / fallback before JS runs) */
     --bg:#16181c; --fg:#e6e6e6; --muted:#8a8f98; --name:#ffffff;
     --card:#1c1f24; --border:#2a2e35; --hover-border:#3a4049;
-    --accent:#2563eb; --accent-fg:#ffffff; --ghost:#2a2e35; --danger:#b91c1c;
+    --accent:#2563eb; --accent-fg:#ffffff; --ghost:#2a2e35; --track:#3a4049; --danger:#b91c1c;
     --sel-border:#16a34a; --sel-bg:#15241a;
   }
   :root[data-theme="light"] {
     --bg:#ffffff; --fg:#1a1d23; --muted:#6b7280; --name:#111418;
     --card:#f3f4f6; --border:#e2e5ea; --hover-border:#c7ccd4;
-    --accent:#2563eb; --accent-fg:#ffffff; --ghost:#e5e7eb; --danger:#dc2626;
+    --accent:#2563eb; --accent-fg:#ffffff; --ghost:#e5e7eb; --track:#cfd4dc; --danger:#dc2626;
     --sel-border:#16a34a; --sel-bg:#e8f6ec;
   }
   @media (prefers-color-scheme: light) {
     :root:not([data-theme]) {
       --bg:#ffffff; --fg:#1a1d23; --muted:#6b7280; --name:#111418;
       --card:#f3f4f6; --border:#e2e5ea; --hover-border:#c7ccd4;
-      --accent:#2563eb; --accent-fg:#ffffff; --ghost:#e5e7eb; --danger:#dc2626;
+      --accent:#2563eb; --accent-fg:#ffffff; --ghost:#e5e7eb; --track:#cfd4dc; --danger:#dc2626;
       --sel-border:#16a34a; --sel-bg:#e8f6ec;
     }
   }
@@ -61,12 +61,13 @@
   .spin.on { opacity:1; animation: spin .8s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   .ph { padding:10px 4px; }
-  .qrow { display:flex; align-items:center; gap:8px; margin-top:8px; }
+  .qrow { position:relative; display:flex; align-items:center; gap:8px; margin-top:8px; }
   .qrow > .muted { flex:0 0 58px; }   /* fixed label column so Quality/Buffer selects line up */
   .qrow select { flex:1; min-width:0; padding:6px; border-radius:7px; font-size:12px;
                  background:var(--card); color:var(--fg); border:1px solid var(--border); }
   .qrow input { flex:1; min-width:0; padding:6px; border-radius:7px; font-size:12px;
                 background:var(--card); color:var(--fg); border:1px solid var(--border); }
+  .qrow > .spin { position:absolute; right:26px; }   /* over the menu button, left of its arrow */
   .qrow button.ghost { flex:none; padding:6px 10px; font-size:12px; }
   .row { display:flex; gap:8px; margin-top:8px; }
   button {
@@ -84,6 +85,7 @@
             background:var(--card); border:1px solid var(--border); color:var(--fg); cursor:pointer; }
   .notice.err { border-color:var(--danger); }
   .notice.auto { display:flex; flex-direction:column; gap:7px; cursor:default; white-space:normal; }
+  #castingView .notice { margin:10px 0 0; }
   .notice.auto button { align-self:flex-start; padding:5px 10px; font-size:12px; }
   #helperOld { white-space:normal; }
   #helperOld a { display:inline-block; margin-top:4px; color:var(--accent); font-weight:600; }
@@ -100,14 +102,64 @@
              color:var(--muted); font-size:12px; cursor:pointer; text-decoration:underline; font-weight:500; }
   .linkbtn:hover { color:var(--fg); }
   .center { text-align:center; }
-  .casting-box { text-align:center; padding:14px 4px 4px; }
-  .casting-box .to { font-size:12px; color:var(--muted); }
-  .casting-box .name { font-size:16px; font-weight:700; margin-top:4px; color:var(--name); }
-  .casting-box .what {
-    margin-top:8px; font-size:12px; color:var(--muted);
+  /* The device a cast runs on, what it plays, and the button that ends it. */
+  .to { display:flex; align-items:center; gap:10px; margin:2px 0 12px; }
+  .to > svg { width:24px; height:24px; flex:none; color:var(--muted); }
+  .to .txt { flex:1; min-width:0; }
+  .to .name { font-size:15px; font-weight:700; line-height:1.3; color:var(--name);
+              overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .to .what {
+    margin-top:2px; font-size:12px; color:var(--muted);
     display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
     overflow:hidden; word-break:break-word;
   }
+  #stopBtn { flex:none; display:flex; align-items:center; gap:5px; padding:8px 12px; font-size:12px; }
+  #stopBtn svg { width:12px; height:12px; }
+  /* Player controls of the running cast, in a strip along the bottom of the popup: the bar on its top
+     edge, then the time, the keys and the end of the video or the way back to the live edge in one
+     line, with the keys centred, and the device's volume. */
+  #player { position:relative; margin:14px -12px -12px; padding:10px 12px 8px;
+            background:var(--card); border-top:1px solid var(--border); }
+  #player #seek { position:absolute; left:0; top:-10px; }
+  /* --v is how much of the bar is filled; the script sets it along with the value. The thumb travels
+     its own width short of the bar, so the fill ends under its middle. */
+  #player input[type=range] {
+    -webkit-appearance:none; appearance:none; display:block; width:100%; min-width:0; margin:0; height:18px;
+    background:linear-gradient(var(--accent),var(--accent)) 0 50% / calc(6px + (100% - 12px) * var(--v, 0)) 4px no-repeat,
+               linear-gradient(var(--track),var(--track)) 0 50% / 100% 4px no-repeat;
+    cursor:pointer;
+  }
+  #player input[type=range]::-webkit-slider-thumb { -webkit-appearance:none; width:12px; height:12px; border:0; border-radius:50%; background:var(--accent); }
+  #player input[type=range]::-moz-range-thumb { width:12px; height:12px; border:0; border-radius:50%; background:var(--accent); }
+  #player input[type=range]::-moz-range-track { background:none; }
+  #player input[type=range]:disabled { cursor:default; opacity:.7; }
+  #player .time { font-size:11px; color:var(--muted); font-variant-numeric:tabular-nums; }
+  #player .end { text-align:right; }
+  .deck { display:grid; grid-template-columns:1fr auto 1fr; align-items:center; margin-top:4px; min-height:46px; }
+  .keys { grid-column:2; display:flex; align-items:center; gap:6px; }
+  #posNow { grid-column:1; grid-row:1; }
+  #posEnd, #goLive { grid-column:3; grid-row:1; }
+  #player button { flex:none; display:flex; align-items:center; justify-content:center; padding:0; border-radius:50%; }
+  #playBtn { width:44px; height:44px; }
+  #playBtn svg { width:24px; height:24px; }
+  #player .skip, #muteBtn { width:34px; height:34px; background:none; color:var(--fg); }
+  #player .skip:hover, #muteBtn:hover { background:var(--ghost); }
+  .skip svg { width:24px; height:24px; }
+  .skip text { font:700 7.5px system-ui, sans-serif; fill:currentColor; stroke:none; }
+  #player #goLive { justify-self:end; gap:5px; padding:5px 9px; border-radius:99px; font-size:11px; line-height:1.2;
+                    white-space:nowrap; background:var(--ghost); color:var(--fg); }
+  #goLive .dot { width:7px; height:7px; border-radius:50%; background:var(--muted); }
+  #player #goLive.on { background:none; padding-right:0; cursor:default; }
+  #goLive.on .dot { background:#e5484d; }
+  #volRow { display:grid; grid-template-columns:34px 1fr 26px auto; align-items:center; gap:4px; margin-top:4px; min-height:34px; }
+  #soundNote { grid-column:1 / 4; font-size:12px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #player #soundBtn { grid-column:4; width:34px; height:34px; margin-left:4px; background:none; color:var(--fg); }
+  #player #soundBtn:hover { background:var(--ghost); }
+  #player #soundBtn.on { color:var(--accent); }
+  #soundBtn svg { width:18px; height:18px; }
+  #soundMenu { background:var(--bg); max-height:150px; }
+  #muteBtn svg { width:18px; height:18px; }
+  #player button:focus-visible, #player input:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
   /* Quality menu: a custom trigger + drill-down list (a native select can't show codec/HDR variants). */
   .qtrig { flex:1; min-width:0; display:flex; align-items:center; gap:6px; padding:6px 8px; border-radius:7px;
            background:var(--card); color:var(--fg); border:1px solid var(--border); cursor:pointer; font-size:12px; }
@@ -214,10 +266,13 @@
 
   <!-- view: casting -->
   <div id="castingView" hidden>
-    <div class="casting-box">
-      <div class="to">📺 <span data-i18n="castingTo">Casting to</span></div>
-      <div class="name" id="castingName"></div>
-      <div class="what" id="castingTitle"></div>
+    <div class="to">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8"/></svg>
+      <div class="txt">
+        <div class="name" id="castingName"></div>
+        <div class="what" id="castingTitle"></div>
+      </div>
+      <button id="stopBtn" class="danger"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/></svg><span data-i18n="stopButton">Stop</span></button>
     </div>
     <div class="qrow">
       <span class="muted" data-i18n="qualityLabel">Quality</span>
@@ -232,7 +287,6 @@
     </div>
     <!-- shown when the device did not launch the branded receiver and the cast plays on Google's default one -->
     <div id="rxNote" class="notice auto" hidden><span data-i18n="plainRxMsg"></span></div>
-    <div class="row"><button id="stopBtn" class="danger" data-i18n="stopButton">Stop</button></div>
     <!-- shown when the cast's page exposed a recording of the ongoing broadcast: jump the cast to the
          beginning, to where the page's own player sits, or back to the live edge -->
     <div id="rewindRow" class="row" hidden>
@@ -248,6 +302,41 @@
         <span class="dot"></span>
         <span class="lbl" data-i18n="backLive">Live</span>
       </button>
+    </div>
+    <!-- shown when the active tab is another page with something to cast -->
+    <div id="replaceRow" class="row" hidden><button id="replaceBtn" class="ghost" data-i18n="castHereInstead">Cast this tab instead</button></div>
+    <div id="player" hidden>
+      <input type="range" id="seek" min="0" max="1" step="1" value="0">
+      <div class="deck">
+        <span id="posNow" class="time"></span>
+        <div class="keys">
+          <button type="button" id="back10" class="skip">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.7 9.7 0 0 0-6.7 2.7L3 8"/><path d="M3 3v5h5"/><text x="12" y="15" text-anchor="middle">10</text></svg>
+          </button>
+          <button type="button" id="playBtn">
+            <svg class="i-play" viewBox="0 0 24 24" fill="currentColor"><path d="M8.5 5.2v13.6c0 .8.9 1.3 1.6.8l10-6.8a1 1 0 0 0 0-1.6l-10-6.8c-.7-.5-1.6 0-1.6.8z"/></svg>
+            <svg class="i-pause" viewBox="0 0 24 24" fill="currentColor"><rect x="6.5" y="5" width="4" height="14" rx="1.2"/><rect x="13.5" y="5" width="4" height="14" rx="1.2"/></svg>
+          </button>
+          <button type="button" id="fwd10" class="skip">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.5 0 4.9 1 6.7 2.7L21 8"/><path d="M21 3v5h-5"/><text x="12" y="15" text-anchor="middle">10</text></svg>
+          </button>
+        </div>
+        <span id="posEnd" class="time end"></span>
+        <button type="button" id="goLive"><span class="dot"></span><span class="lbl"></span></button>
+      </div>
+      <div id="volRow">
+        <button type="button" id="muteBtn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z" fill="currentColor"/><path class="i-on" d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/><path class="i-off" d="m17 9 5 6M22 9l-5 6"/></svg>
+        </button>
+        <input type="range" id="vol" min="0" max="100" step="1" value="0">
+        <span id="volNum" class="time end"></span>
+        <span id="soundNote" hidden></span>
+        <!-- which equipment the volume above belongs to: the TV, or the one its sound comes out of -->
+        <button type="button" id="soundBtn" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2.5" width="14" height="19" rx="2.5"/><circle cx="12" cy="14.5" r="3.5"/><path d="M12 7h.01"/></svg>
+        </button>
+      </div>
+      <div id="soundMenu" class="qmenu" hidden></div>
     </div>
   </div>
 </body>

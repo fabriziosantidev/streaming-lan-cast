@@ -55,7 +55,7 @@
   </div>
   <div id="updAsk" class="ask" hidden>
     <b data-i18n="optUpdAsk">Should the helper update itself?</b>
-    <p class="muted" data-i18n="optUpdAskHelp">It installs only versions signed by the project, never during a cast. You can change this later under Helper updates.</p>
+    <p class="muted" data-i18n="optUpdAskHelp">It updates while you're not using it. You can change this setting later.</p>
     <div class="trow">
       <button id="updYes" type="button" data-i18n="optUpdYes">Yes, update it automatically</button>
       <button id="updNo" type="button" class="ghost" data-i18n="optUpdNo">No, I'll update it myself</button>
@@ -71,6 +71,12 @@
   <label class="opt"><input id="autoUpdate" type="checkbox"> <span data-i18n="optAutoUpdate">Install new helper versions automatically</span></label>
   <p class="muted" data-i18n="optAutoUpdateHelp">Signed versions only, never during a cast.</p>
   <p class="muted" id="autoUpdOff" hidden></p>
+  <h2 data-i18n="optLogHead">Report a problem</h2>
+  <p class="muted" data-i18n="optLogHelp">Copies the helper's recent log, to paste into a report. It shows the sites you cast from and the names of your devices, but not the titles or full addresses of the videos. Read it over before you share it.</p>
+  <div class="row">
+    <button id="copyLog" type="button" class="ghost" data-i18n="optLogCopy">Copy log</button>
+    <span id="logState" role="status"></span>
+  </div>
 <script src="browser-polyfill.js"></script>
 <script src="constants.js"></script>
 <script src="options.js"></script>

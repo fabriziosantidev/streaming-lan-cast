@@ -20,6 +20,9 @@
   "stopButton": {
     "message": "Parar"
   },
+  "castHereInstead": {
+    "message": "Castear esta pestaña en su lugar"
+  },
   "rewindStart": {
     "message": "Inicio"
   },
@@ -31,6 +34,39 @@
   },
   "backLive": {
     "message": "Vivo"
+  },
+  "playLabel": {
+    "message": "Reproducir"
+  },
+  "pauseLabel": {
+    "message": "Pausar"
+  },
+  "muteLabel": {
+    "message": "Silenciar"
+  },
+  "unmuteLabel": {
+    "message": "Activar sonido"
+  },
+  "volumeLabel": {
+    "message": "Volumen"
+  },
+  "soundPick": {
+    "message": "Elegí de qué equipo manejar el volumen"
+  },
+  "soundLost": {
+    "message": "$1 no contesta"
+  },
+  "seekLabel": {
+    "message": "Posición de reproducción"
+  },
+  "goLive": {
+    "message": "Ir al vivo"
+  },
+  "back10Label": {
+    "message": "Retroceder 10 segundos"
+  },
+  "fwd10Label": {
+    "message": "Adelantar 10 segundos"
   },
   "searching": {
     "message": "Buscando dispositivos..."
@@ -67,6 +103,15 @@
   },
   "errCantCast": {
     "message": "No se puede castear esta pestaña."
+  },
+  "errHelperRestart": {
+    "message": "Se actualizó el Python del ayudante. El ayudante se está reiniciando; reintentá en unos segundos."
+  },
+  "errTvUnreachable": {
+    "message": "La tele no responde. Fijate que esté prendida y en la misma red."
+  },
+  "errTvNoPlay": {
+    "message": "La tele no pudo reproducir este video."
   },
   "errDrm": {
     "message": "Este stream está protegido con DRM, así que no se puede castear."
@@ -186,7 +231,7 @@
     "message": "¿Querés que el ayudante se actualice solo?"
   },
   "optUpdAskHelp": {
-    "message": "Instala solo versiones firmadas por el proyecto, nunca durante una transmisión. Podés cambiarlo después en Actualizaciones del ayudante."
+    "message": "Se actualiza cuando no lo estás usando. Podés cambiar esta configuración más adelante."
   },
   "optUpdYes": {
     "message": "Sí, que se actualice solo"
@@ -218,5 +263,23 @@
   "helperUpdatedMsg": {
     "message": "El ayudante ya está en la versión $1.",
     "description": "$1 la versión del helper que corre ahora"
+  },
+  "optLogHead": {
+    "message": "Informar un problema"
+  },
+  "optLogHelp": {
+    "message": "Copia el registro reciente del ayudante para pegarlo en un reporte. Muestra los sitios desde los que casteaste y los nombres de tus dispositivos, pero no los títulos ni las direcciones completas de los videos. Revisalo antes de compartirlo."
+  },
+  "optLogCopy": {
+    "message": "Copiar registro"
+  },
+  "optLogCopied": {
+    "message": "Registro copiado ✓"
+  },
+  "optLogOld": {
+    "message": "Actualizá el ayudante para poder copiar su registro."
+  },
+  "optLogFailed": {
+    "message": "No se pudo copiar el registro. Fijate que el ayudante esté abierto y que el token sea correcto."
   }
 }

@@ -20,6 +20,9 @@
   "stopButton": {
     "message": "Stop"
   },
+  "castHereInstead": {
+    "message": "Cast this tab instead"
+  },
   "rewindStart": {
     "message": "Start"
   },
@@ -31,6 +34,39 @@
   },
   "backLive": {
     "message": "Live"
+  },
+  "playLabel": {
+    "message": "Play"
+  },
+  "pauseLabel": {
+    "message": "Pause"
+  },
+  "muteLabel": {
+    "message": "Mute"
+  },
+  "unmuteLabel": {
+    "message": "Unmute"
+  },
+  "volumeLabel": {
+    "message": "Volume"
+  },
+  "soundPick": {
+    "message": "Choose what the volume controls"
+  },
+  "soundLost": {
+    "message": "$1 is not answering"
+  },
+  "seekLabel": {
+    "message": "Playback position"
+  },
+  "goLive": {
+    "message": "Go live"
+  },
+  "back10Label": {
+    "message": "Back 10 seconds"
+  },
+  "fwd10Label": {
+    "message": "Forward 10 seconds"
   },
   "searching": {
     "message": "Searching for devices..."
@@ -67,6 +103,15 @@
   },
   "errCantCast": {
     "message": "Can't cast this tab."
+  },
+  "errHelperRestart": {
+    "message": "The helper's Python was updated. The helper is restarting; try again in a few seconds."
+  },
+  "errTvUnreachable": {
+    "message": "The TV isn't answering. Check that it's on and on the same network."
+  },
+  "errTvNoPlay": {
+    "message": "The TV couldn't play this video."
   },
   "errDrm": {
     "message": "This stream is DRM-protected, so it can't be cast."
@@ -186,7 +231,7 @@
     "message": "Should the helper update itself?"
   },
   "optUpdAskHelp": {
-    "message": "It installs only versions signed by the project, never during a cast. You can change this later under Helper updates."
+    "message": "It updates while you're not using it. You can change this setting later."
   },
   "optUpdYes": {
     "message": "Yes, update it automatically"
@@ -218,5 +263,23 @@
   "helperUpdatedMsg": {
     "message": "The helper now runs version $1.",
     "description": "$1 the helper version now running"
+  },
+  "optLogHead": {
+    "message": "Report a problem"
+  },
+  "optLogHelp": {
+    "message": "Copies the helper's recent log, to paste into a report. It shows the sites you cast from and the names of your devices, but not the titles or full addresses of the videos. Read it over before you share it."
+  },
+  "optLogCopy": {
+    "message": "Copy log"
+  },
+  "optLogCopied": {
+    "message": "Log copied ✓"
+  },
+  "optLogOld": {
+    "message": "Update the helper to copy its log."
+  },
+  "optLogFailed": {
+    "message": "Could not copy the log. Check that the helper is running and the token is right."
   }
 }
