@@ -42,12 +42,13 @@ bundles streamlink, pychromecast, zeroconf, and curl_cffi, and ships `ffmpeg.exe
 
 ### ffmpeg
 - Role: the helper invokes `ffmpeg` as a subprocess to remux a high-res YouTube VOD (separate audio and
-  video) into a castable HLS stream. Shipped as a prebuilt static binary next to the helper, not linked
-  into it: `ffmpeg.exe` on Windows (a BtbN LGPL build), and a static `ffmpeg` the installer downloads on
-  Linux (johnvansickle) and macOS (evermeet.cx).
+  video) into a castable HLS stream. Shipped as a prebuilt binary next to the helper, not linked into
+  it: `ffmpeg.exe` on Windows (an LGPL build from FFmpeg-Builds), and an `ffmpeg` the installer
+  downloads on Linux (the same LGPL builds, or johnvansickle where those do not run) and macOS
+  (evermeet.cx).
 - License: GNU LGPL-2.1-or-later or GPL, depending on the build's configuration; each build ships its
   own license text (bundled as `ffmpeg-LICENSE.txt` on Windows).
-- Project: https://ffmpeg.org (builds: https://github.com/BtbN/FFmpeg-Builds,
+- Project: https://ffmpeg.org (builds: https://github.com/FFmpeg-Builds/FFmpeg-Builds,
   https://johnvansickle.com/ffmpeg/, https://evermeet.cx/ffmpeg/)
 
 ### Python standard library

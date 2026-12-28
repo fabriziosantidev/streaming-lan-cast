@@ -80,6 +80,8 @@ fetch() {
   mv -f "$tmp" "$dst"
 }
 
+sha256_of() { "$PY" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"; }
+
 # Point HELPER_URL and UNINSTALL_URL at the latest release instead of main. The version file's
 # "update" block gives the release version, the helper's url under that version's tag, and the
 # helper's SHA-256; they are used only when that version equals the file's "helper" field. The
@@ -239,28 +241,47 @@ say "  installing streamlink + pychromecast (this downloads a few MB)"
 "$VENV/bin/python" -m pip install --quiet --upgrade yt-dlp
 say "  ${DIM}$("$VENV/bin/python" -m streamlink --version 2>/dev/null || echo streamlink)${RST}"
 
-# ffmpeg remuxes a high-res YouTube VOD (separate audio + video) into a castable HLS. Bundle a static
-# build in the data dir (no sudo) so it works out of the box; the helper finds it next to itself. A
-# system ffmpeg already on PATH is used as-is; a failed download falls back to the manual hint below.
+# ffmpeg remuxes a high-res YouTube VOD (separate audio + video) into a castable HLS. Bundle a build
+# in the data dir (no sudo), where the helper finds it next to itself. A system ffmpeg already on PATH
+# is used as-is; a bundled one older than FFMPEG_MIN is replaced. Each download has to run once before
+# it is installed; if it doesn't start, the loop tries the next url. The first Linux build needs
+# glibc 2.28; the second is fully static, an older ffmpeg, and the only one for a system without that
+# glibc. With no ffmpeg installed at the end, the hint below says how to get one.
 FFMPEG_DST="$DATA_DIR/ffmpeg"
-if ! command -v ffmpeg >/dev/null 2>&1 && [ ! -x "$FFMPEG_DST" ]; then
-  ff_url=""
+FFMPEG_MIN=9
+FFMPEG_MAC_SHA="9962f7b3c01af9ac89673c91df9ef998343a280ac0857c295e2d2a301820598a"
+glibc_minor="$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc 2\.\([0-9][0-9]*\).*/\1/p' || true)"
+[ "$OS" = "Linux" ] && [ "${glibc_minor:-0}" -lt 28 ] && FFMPEG_MIN=7
+ff_major() { "$1" -version 2>/dev/null | sed -n '1s/^ffmpeg version n\{0,1\}\([0-9][0-9]*\)\..*/\1/p'; }
+ff_have=""
+[ -x "$FFMPEG_DST" ] && ff_have="$(ff_major "$FFMPEG_DST" || true)"
+if { [ -x "$FFMPEG_DST" ] && [ "${ff_have:-0}" -lt "$FFMPEG_MIN" ]; } \
+   || { [ ! -x "$FFMPEG_DST" ] && ! command -v ffmpeg >/dev/null 2>&1; }; then
+  ff_btbn="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest"
+  ff_jvs="https://johnvansickle.com/ffmpeg/releases/ffmpeg-release"
   case "$OS/$(uname -m)" in
-    Linux/x86_64|Linux/amd64)   ff_url="https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz" ;;
-    Linux/aarch64|Linux/arm64)  ff_url="https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-arm64-static.tar.xz" ;;
-    Darwin/*)                   ff_url="https://evermeet.cx/ffmpeg/getrelease/ffmpeg/zip" ;;
+    Linux/x86_64|Linux/amd64)   ff_urls="$ff_btbn-linux64-lgpl-9.1.tar.xz $ff_jvs-amd64-static.tar.xz" ;;
+    Linux/aarch64|Linux/arm64)  ff_urls="$ff_btbn-linuxarm64-lgpl-9.1.tar.xz $ff_jvs-arm64-static.tar.xz" ;;
+    Darwin/*)                   ff_urls="https://evermeet.cx/ffmpeg/ffmpeg-9.1.zip" ;;
+    *)                          ff_urls="" ;;
   esac
-  if [ -n "$ff_url" ]; then
-    say "  downloading a bundled ffmpeg for high-res VOD (~20-40 MB)"
+  [ "$FFMPEG_MIN" -lt 9 ] && ff_urls="${ff_urls#* }"
+  [ -n "$ff_urls" ] && say "  downloading a bundled ffmpeg for high-res VOD (~30-60 MB)"
+  for ff_url in $ff_urls; do
     ff_tmp="$(mktemp -d)"
     case "$ff_url" in
-      *.zip) fetch "$ff_url" "$ff_tmp/ff.zip"    && ( cd "$ff_tmp" && unzip -q ff.zip ) 2>/dev/null || true ;;
-      *)     fetch "$ff_url" "$ff_tmp/ff.tar.xz" && ( cd "$ff_tmp" && tar xf ff.tar.xz ) 2>/dev/null || true ;;
+      *.tar.xz) fetch "$ff_url" "$ff_tmp/ff.tar.xz" && ( cd "$ff_tmp" && tar xf ff.tar.xz ) 2>/dev/null || true ;;
+      *)        fetch "$ff_url" "$ff_tmp/ff.zip" && [ "$(sha256_of "$ff_tmp/ff.zip")" = "$FFMPEG_MAC_SHA" ] \
+                  && ( cd "$ff_tmp" && unzip -q ff.zip ) 2>/dev/null || true ;;
     esac
     ff_bin="$(find "$ff_tmp" -type f -name ffmpeg 2>/dev/null | head -1)"
-    [ -n "$ff_bin" ] && install -m 0755 "$ff_bin" "$FFMPEG_DST"
+    ff_ok=""
+    if [ -n "$ff_bin" ] && chmod 0755 "$ff_bin" && "$ff_bin" -version >/dev/null 2>&1; then
+      install -m 0755 "$ff_bin" "$FFMPEG_DST.new" && mv -f "$FFMPEG_DST.new" "$FFMPEG_DST" && ff_ok=1
+    fi
     rm -rf "$ff_tmp"
-  fi
+    [ -n "$ff_ok" ] && break
+  done
   if [ -x "$FFMPEG_DST" ]; then
     say "  bundled ffmpeg -> $FFMPEG_DST"
   else
@@ -280,7 +301,7 @@ else
   release_files
   fetch "$HELPER_URL" "$HELPER_DST.new" || die "could not download the helper from $HELPER_URL"
   if [ -n "$HELPER_SHA" ]; then
-    got="$("$PY" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$HELPER_DST.new")" || got=""
+    got="$(sha256_of "$HELPER_DST.new")" || got=""
     [ "$got" = "$HELPER_SHA" ] || { rm -f "$HELPER_DST.new"; die "the downloaded helper does not match the release's SHA-256 and was discarded; any helper already installed is unchanged. Try again later."; }
   fi
   mv -f "$HELPER_DST.new" "$HELPER_DST"

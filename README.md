@@ -57,7 +57,7 @@ per-install token. See [`PRIVACY.md`](PRIVACY.md).
 - **ffmpeg** remuxes on-demand video (like a high-res YouTube VOD), transcodes a source the device can't
   decode (such as AV1) to H.264, and muxes streams that carry separate audio and video tracks. The
   installers set it up for you: the Windows `.exe` bundles it, and the
-  Linux/macOS installer downloads a static build into the data directory. You only need to install one
+  Linux/macOS installer downloads a build into the data directory. You only need to install one
   yourself if that download is skipped or fails (Linux `apt install ffmpeg`, macOS `brew install ffmpeg`).
 
 ## Install
