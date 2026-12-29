@@ -1,13 +1,13 @@
 {
-  "helper": "0.6.4",
+  "helper": "0.6.5",
   "min_extension": "0.4.0",
   "update": {
-    "version": "0.6.4",
+    "version": "0.6.5",
     "files": {
       "python": {
-        "url": "https://raw.githubusercontent.com/fabriziosantidev/streaming-lan-cast/v0.6.4/helper/streaming-lan-cast-helper.py",
-        "sha256": "5d60832f5047506475f2ebdc6166a3a4b40735f38c8f5195c5e7cb54131a0bc3",
-        "size": 411234,
+        "url": "https://raw.githubusercontent.com/fabriziosantidev/streaming-lan-cast/v0.6.5/helper/streaming-lan-cast-helper.py",
+        "sha256": "60aa2706f6b2e488d659b54c318a19c9d42d55fb46682ed5f917ccce6a62ddc3",
+        "size": 488308,
         "pip": [
           "streamlink",
           "pychromecast",
@@ -16,11 +16,11 @@
         ]
       },
       "windows": {
-        "url": "https://github.com/fabriziosantidev/streaming-lan-cast/releases/download/v0.6.4/Streaming-LAN-Cast-Setup-0.6.4.exe",
-        "sha256": "368a951a9aeb65bbcc09e583baeb616784771d8e0e304c3182a566af2689af89",
-        "size": 91055936
+        "url": "https://github.com/fabriziosantidev/streaming-lan-cast/releases/download/v0.6.5/Streaming-LAN-Cast-Setup-0.6.5.exe",
+        "sha256": "75b621957d3d846e439b684d1ea19b633c9f7f4255c820d450e1bf71739725bc",
+        "size": 91158240
       }
     },
-    "sig": "9e7c5cd595f66ecdfbacbbd1aa3276a6f428dbceef15f6bea8af1164ff92397d52319958a8f55df68fbdd8ea69aec94abe38e308165b1e0c2e56d10df662c405"
+    "sig": "d569a02c4bc49fe600789ebfc8b917e3640dc13735e714a5e03ea089766f3303dda2a933a6c0ddbb0e94aa230dd9b9ed2d48b1d2e581cd8e19a102077997f502"
   }
 }
